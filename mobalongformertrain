@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""VulHeapVLM: ViT + CodeBERT embeddings + Longformer + MoBA-style routing.
+
+Usage (Linux, Python 3.10+, PyTorch 2.1+, compatible torchvision,
+transformers 4.40-4.49, scikit-learn>=1.3, pandas, numpy, Pillow, openpyxl):
+    python VulHeapVLM_MoBA_Longformer_10Fold.py --hbo-label 1
+    python VulHeapVLM_MoBA_Longformer_10Fold.py --hbo-label 1 --fold 0
+    python VulHeapVLM_MoBA_Longformer_10Fold.py --hbo-label 1 --eval-only
+    python VulHeapVLM_MoBA_Longformer_10Fold.py --self-test
+
+IMPORTANT:
+  * Change --hbo-label to the actual HBO label (0 or 1); no label is assumed.
+  * Excel is headerless by default: col 0=label, 1=code, 2=program-family ID.
+    --group-column must identify the ORIGINAL program/CVE/test-case family,
+    not merely a unique generated-variant name. Update your Excel if needed.
+  * Images are already produced offline; image ID is original Excel row + 1.
+    For the paper's shared-input experiment, col 1 must contain the DFS-expanded
+    sequence from which the corresponding heap-spatial image was rendered.
+  * This file does NOT generate DFS sequences, validate HBO labels, detect
+    near-duplicates, or perform syntactic perturbations. Do these upstream.
+  * 10 folds: train on 8, validate on 1, test on 1. Grouped stratification
+    preserves groups, so the realised proportions may differ slightly.
+  * Default max tokens=16384; batch=1 + accumulation=4 and AMP/checkpointing
+    reduce memory, but 16K training still requires substantial GPU memory.
+  * Model outputs are newly measured, never copied from the manuscript.
+  * MoBA is a bidirectional block-to-block routing implementation, not a
+    drop-in reproduction of the original token-routed causal MoBA kernel.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_fscore_support
+from sklearn.model_selection import StratifiedGroupKFold
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from torchvision.models import vit_b_16, ViT_B_16_Weights
+from transformers import AutoTokenizer, AutoModel, AutoConfig, LongformerModel
+
+WORK_DIR = Path('/zhangliqiang/bufferoverflow')
+CODEBERT_NAME = 'microsoft/codebert-base'
+LONGFORMER_NAME = 'allenai/longformer-base-4096'
+N_FOLDS = 10
+FUSION_DIM = 512
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--excel', type=Path, default=WORK_DIR / 'sourcecppfixtrun.xlsx')
+    p.add_argument('--image-dir', type=Path, default=WORK_DIR / 'newbof')
+    p.add_argument('--output-dir', type=Path, default=WORK_DIR / 'vulheapvlm_moba_longformer_cv')
+    p.add_argument('--fold-file', type=Path, default=None,
+                   help='Optional shared fold_assignments.csv to reuse across model variants')
+    p.add_argument('--label-column', type=int, default=0)
+    p.add_argument('--code-column', type=int, default=1)
+    p.add_argument('--group-column', type=int, default=2,
+                   help='Column containing common ORIGINAL source/CVE/template-family ID')
+    p.add_argument('--allow-ungrouped', action='store_true',
+                   help='Allow missing family IDs; exact duplicates still grouped; NOT a family-leakage guarantee')
+    p.add_argument('--hbo-label', type=int, choices=[0, 1], default=None)
+    p.add_argument('--fold', default='all', help='all or one fold index (0..9)')
+    p.add_argument('--encoder', choices=['hybrid', 'longformer', 'moba'], default='hybrid')
+    p.add_argument('--modality', choices=['fusion', 'visual', 'text'], default='fusion')
+    p.add_argument('--no-pretrained-embeddings', action='store_true',
+                   help='Ablation: initialize token embeddings randomly; all other settings unchanged')
+    p.add_argument('--fusion', choices=['confidence', 'fixed', 'concat', 'gated-sum'], default='confidence')
+    p.add_argument('--max-length', type=int, default=16384)
+    p.add_argument('--attention-window', type=int, default=512)
+    p.add_argument('--block-size', type=int, default=128)
+    p.add_argument('--top-k', type=int, default=4, help='Number of selected distant blocks per query block/head')
+    p.add_argument('--route-chunk', type=int, default=8, help='Query blocks processed together')
+    p.add_argument('--batch-size', type=int, default=1)
+    p.add_argument('--grad-accum', type=int, default=4)
+    p.add_argument('--epochs', type=int, default=10)
+    p.add_argument('--lr', type=float, default=1e-5)
+    p.add_argument('--weight-decay', type=float, default=3e-4)
+    p.add_argument('--dropout', type=float, default=0.3)
+    p.add_argument('--aux-weight', type=float, default=0.3)
+    p.add_argument('--class-weights', nargs=2, type=float, default=[1., 1.3], metavar=('LABEL0', 'LABEL1'))
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--num-workers', type=int, default=0)
+    p.add_argument('--codebert', default=CODEBERT_NAME, help='HF model name or local checkpoint folder')
+    p.add_argument('--longformer', default=LONGFORMER_NAME, help='HF model name or local checkpoint folder')
+    p.add_argument('--local-files-only', action='store_true')
+    p.add_argument('--no-amp', action='store_true')
+    p.add_argument('--no-gradient-checkpointing', action='store_true')
+    p.add_argument('--eval-only', action='store_true', help='Evaluate independently stored fold checkpoints')
+    p.add_argument('--prepare-only', action='store_true', help='Validate Excel/images and save folds without loading models')
+    p.add_argument('--self-test', action='store_true', help='Small synthetic routing/split/metric tests; no model downloads')
+    a = p.parse_args()
+    if a.self_test:
+        return a
+    if a.hbo_label is None:
+        p.error('Set --hbo-label 0 or --hbo-label 1 according to the actual Excel labels.')
+    if a.fold != 'all' and a.fold not in [str(i) for i in range(N_FOLDS)]:
+        p.error('--fold must be all or 0..9')
+    if min(a.batch_size, a.grad_accum, a.epochs, a.block_size, a.route_chunk) < 1 or a.top_k < 0:
+        p.error('Batch, accumulation, epochs, block size and chunk must be positive; top-k >= 0')
+    if a.attention_window < 2 or a.attention_window % 2:
+        p.error('--attention-window must be positive and even')
+    if a.max_length < 2 or a.max_length > 16384:
+        p.error('--max-length must be in [2, 16384]')
+    if a.num_workers < 0 or not 0 <= a.dropout < 1 or a.aux_weight < 0:
+        p.error('Invalid workers, dropout or auxiliary loss weight')
+    if min(a.class_weights) <= 0:
+        p.error('Class weights must be positive')
+    if a.eval_only and a.prepare_only:
+        p.error('Choose either --eval-only or --prepare-only')
+    return a
+
+
+def seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def hash_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def group_related(families, code_hashes):
+    """Union family IDs and EXACT duplicate code; transitive closure is important."""
+    n = len(families)
+    parent = list(range(n))
+    def find(i):
+        while i != parent[i]:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    def union(i, j):
+        a, b = find(i), find(j)
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    seen = {}
+    for i, (fam, code_hash) in enumerate(zip(families, code_hashes)):
+        for key in [('family', fam), ('code', code_hash)]:
+            if key[0] == 'family' and not key[1]:
+                continue
+            j = seen.setdefault(key, i)
+            union(i, j)
+    return [f'g{find(i)}' for i in range(n)]
+
+
+def load_dataset(a):
+    raw = pd.read_excel(a.excel, header=None, dtype=object)
+    if max(a.label_column, a.code_column) >= raw.shape[1] or min(a.label_column, a.code_column) < 0:
+        raise ValueError('Excel label/code column does not exist.')
+    df = pd.DataFrame({'sample_id': raw.index + 1,
+                       'label': pd.to_numeric(raw.iloc[:, a.label_column], errors='coerce'),
+                       'code': raw.iloc[:, a.code_column].fillna('').astype(str)})
+    if 0 <= a.group_column < raw.shape[1]:
+        df['family'] = raw.iloc[:, a.group_column].fillna('').astype(str).str.strip()
+    else:
+        df['family'] = ''
+    df = df[df.label.isin([0, 1])].copy().reset_index(drop=True)
+    df['label'] = df.label.astype(int)
+    if df.empty or df.label.nunique() != 2:
+        raise ValueError('Excel must contain valid samples from BOTH classes.')
+    empty = df.code.str.strip().eq('')
+    if empty.any():
+        raise ValueError(f'{int(empty.sum())} samples have empty code. Repair/exclude them before splitting.')
+    missing = df.family.eq('')
+    if missing.any() and not a.allow_ungrouped:
+        raise ValueError(f'{int(missing.sum())} samples lack a source-family ID. Add group IDs, or explicitly use --allow-ungrouped.')
+    if missing.any() or df.family.nunique() == len(df):
+        warnings.warn('Some/all family IDs are missing or unique. Verify original-program/CVE/template families upstream; exact-code grouping alone does not prevent near-duplicate leakage.')
+    df['code_hash'] = df.code.map(lambda x: hash_text(x.strip()))
+    conflicts = df.groupby('code_hash').label.nunique().gt(1)
+    if conflicts.any():
+        warnings.warn(f'{int(conflicts.sum())} exact code hashes have conflicting labels. They are grouped, but labels/context require separate verification.')
+    df['group_id'] = group_related(df.family.tolist(), df.code_hash.tolist())
+    df['image_name'] = df.sample_id.map(lambda x: f'bof{x}.png')
+    if a.modality != 'text':
+        absent = [x for x in df.image_name if not (a.image_dir / x).is_file()]
+        if absent:
+            raise FileNotFoundError(f'{len(absent)} images absent, e.g. {absent[:5]}. Use original row-based image IDs.')
+    print(f'Samples: {len(df)}, label counts: {df.label.value_counts().to_dict()}, groups: {df.group_id.nunique()}')
+    return df
+
+
+def make_folds(df, seed, fold_file=None):
+    cols = ['sample_id', 'label', 'family', 'code_hash', 'group_id']
+    if fold_file is not None and Path(fold_file).exists():
+        saved = pd.read_csv(fold_file, dtype={'family': str, 'code_hash': str, 'group_id': str}, keep_default_na=False)
+        if saved.sample_id.duplicated().any():
+            raise ValueError('Duplicate IDs in fold file.')
+        check = df[cols].merge(saved[cols + ['fold']], on=cols, how='outer', indicator=True)
+        if len(check) != len(df) or not check['_merge'].eq('both').all():
+            raise ValueError('Existing fold file does not match sample IDs, code hashes, labels or groups.')
+        d = df[cols].merge(saved[['sample_id', 'fold']], on='sample_id', validate='one_to_one')
+        f = pd.to_numeric(d.fold, errors='raise').to_numpy()
+        if not np.isin(f, np.arange(N_FOLDS)).all():
+            raise ValueError('Invalid fold indices in fold file.')
+        folds = f.astype(int)
+    else:
+        folds = np.full(len(df), -1, dtype=int)
+        splitter = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=seed)
+        for k, (_, ix) in enumerate(splitter.split(df, df.label, df.group_id)):
+            if (folds[ix] != -1).any():
+                raise AssertionError('Duplicate fold allocation.')
+            folds[ix] = k
+    if (folds < 0).any():
+        raise AssertionError('Some samples have no fold.')
+    manifest = df[cols].copy()
+    manifest['fold'] = folds
+    if manifest.groupby('group_id').fold.nunique().max() != 1:
+        raise ValueError('Related samples span multiple folds.')
+    for k in range(N_FOLDS):
+        labels = manifest.loc[manifest.fold == k, 'label']
+        if set(labels) != {0, 1}:
+            raise ValueError(f'Fold {k} lacks a class. Check family sizes and class distribution before reporting 10-fold results.')
+    return manifest
+
+
+def split_fold(manifest, fold):
+    test = manifest.fold.eq(fold).to_numpy()
+    val = manifest.fold.eq((fold + 1) % N_FOLDS).to_numpy()
+    train = ~(test | val)
+    if not (train | val | test).all() or (train & val).any() or (train & test).any() or (val & test).any():
+        raise AssertionError('Invalid train/validation/test split.')
+    return np.flatnonzero(train), np.flatnonzero(val), np.flatnonzero(test)
+
+
+def metrics(y, pred, hbo_label):
+    y = np.asarray(y, dtype=int)
+    pred = np.asarray(pred, dtype=int)
+    if len(y) == 0 or len(y) != len(pred):
+        raise ValueError('Empty/mismatched predictions')
+    p, r, f, n = precision_recall_fscore_support(y, pred, labels=[0, 1], zero_division=0)
+    cm = confusion_matrix(y, pred, labels=[1-hbo_label, hbo_label])
+    tn, fp, fn, tp = map(int, cm.ravel())
+    result = {'n': int(len(y)), 'accuracy': float(accuracy_score(y, pred)),
+              'macro_precision': float(p.mean()), 'macro_recall': float(r.mean()), 'macro_f1': float(f.mean()),
+              'weighted_precision': float(np.average(p, weights=n)),
+              'weighted_recall': float(np.average(r, weights=n)),
+              'weighted_f1': float(np.average(f, weights=n)),
+              'hbo_precision': float(p[hbo_label]), 'hbo_recall': float(r[hbo_label]),
+              'hbo_f1': float(f[hbo_label]), 'hbo_support': int(n[hbo_label]),
+              'tp': tp, 'fp': fp, 'tn': tn, 'fn': fn}
+    return result
+
+
+class BOFDataset(Dataset):
+    def __init__(self, df, image_dir, modality):
+        self.df = df.reset_index(drop=True)
+        self.image_dir = image_dir
+        self.modality = modality
+        # Do not horizontally flip heap diagrams: the left/right orientation can carry meaning.
+        # Same image normalization as the original script.
+        self.transform = transforms.Compose([
+            transforms.Resize((224, 224)), transforms.ToTensor(),
+            transforms.Normalize([0.5] * 3, [0.5] * 3)])
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        item = {'sample_id': int(row.sample_id), 'label': int(row.label),
+                'image_name': row.image_name, 'code': row.code, 'family': row.family}
+        if self.modality != 'text':
+            with Image.open(self.image_dir / row.image_name) as img:
+                item['image'] = self.transform(img.convert('RGB'))
+        return item
+
+
+class Collator:
+    def __init__(self, tokenizer, args):
+        self.tokenizer = tokenizer
+        self.a = args
+
+    def __call__(self, rows):
+        batch = {k: [r[k] for r in rows] for k in ('sample_id', 'image_name', 'family')}
+        batch['label'] = torch.tensor([r['label'] for r in rows], dtype=torch.long)
+        if self.a.modality != 'text':
+            batch['image'] = torch.stack([r['image'] for r in rows])
+        if self.a.modality != 'visual':
+            enc = self.tokenizer([r['code'] for r in rows], padding=True, truncation=True,
+                                 max_length=self.a.max_length, return_tensors='pt')
+            # HF Longformer requires a multiple of its attention window. Pad ourselves
+            # so the MoBA layers receive exactly the matching mask. Padding beyond the
+            # configured content limit is masked and does not extend real context.
+            multiple = self.a.attention_window if self.a.encoder != 'moba' else 1
+            length = enc['input_ids'].shape[1]
+            extra = (-length) % multiple
+            batch['input_ids'] = F.pad(enc['input_ids'], (0, extra), value=self.tokenizer.pad_token_id)
+            batch['attention_mask'] = F.pad(enc['attention_mask'], (0, extra), value=0).bool()
+        return batch
+
+
+class BlockRoutingAttention(nn.Module):
+    """Bidirectional MoBA-style attention: route each query BLOCK/head to top-k
+    distant key blocks by mean-pooled Q/K similarity. Always include its own
+    block; conduct exact token attention over selected blocks only.
+
+    Routing uses a block score matrix (Nblocks^2), not token-wise dense T^2
+    attention. Top-k is a discrete selection; Q/K/V within selected blocks
+    remain trainable. This is block-to-block routing, not original causal MoBA.
+    """
+    def __init__(self, dim, heads, block_size, top_k, dropout=0.1, route_chunk=8):
+        super().__init__()
+        if dim % heads:
+            raise ValueError('hidden size must be divisible by heads')
+        self.heads, self.d = heads, dim // heads
+        self.block_size, self.top_k = block_size, top_k
+        self.dropout, self.route_chunk = dropout, route_chunk
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.out = nn.Linear(dim, dim)
+
+    def forward(self, x, mask):
+        b, t, dim = x.shape
+        s, h, d = self.block_size, self.heads, self.d
+        pad = (-t) % s
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
+            mask = F.pad(mask, (0, pad), value=False)
+        nb = x.shape[1] // s
+        mb = mask.reshape(b, nb, s)
+        q, k, v = self.qkv(x).reshape(b, nb, s, 3, h, d).permute(3, 0, 4, 1, 2, 5).unbind(0)
+        valid = mb.any(-1)
+        w = mb[:, None, :, :, None].to(q.dtype)
+        count = w.sum(-2).clamp_min(1)
+        qmean = (q * w).sum(-2) / count
+        kmean = (k * w).sum(-2) / count
+        # Block-to-block routing, computed only once per layer.
+        score = torch.matmul(qmean.float(), kmean.float().transpose(-1, -2)) / math.sqrt(d)
+        eye = torch.eye(nb, dtype=torch.bool, device=x.device)[None, None]
+        score = score.masked_fill(eye | ~valid[:, None, None, :], -torch.inf)
+        remote_n = min(self.top_k, nb - 1)
+        if remote_n:
+            vals, idx = score.topk(remote_n, dim=-1)
+            route_valid = torch.isfinite(vals)
+        else:
+            idx = torch.empty(b, h, nb, 0, dtype=torch.long, device=x.device)
+            route_valid = torch.empty(b, h, nb, 0, dtype=torch.bool, device=x.device)
+        self_block = torch.arange(nb, device=x.device).view(1, 1, nb, 1).expand(b, h, -1, -1)
+        routes = torch.cat((self_block, idx), dim=-1)
+        route_valid = torch.cat((valid[:, None, :, None].expand(b, h, -1, -1), route_valid), dim=-1)
+        batch_ix = torch.arange(b, device=x.device).view(b, 1, 1, 1)
+        head_ix = torch.arange(h, device=x.device).view(1, h, 1, 1)
+        attended = []
+        keys_per_query = routes.shape[-1] * s
+        for start in range(0, nb, self.route_chunk):
+            end = min(start + self.route_chunk, nb)
+            n = end - start
+            route = routes[:, :, start:end, :]
+            kn = k[batch_ix, head_ix, route].reshape(b*h*n, 1, keys_per_query, d)
+            vn = v[batch_ix, head_ix, route].reshape(b*h*n, 1, keys_per_query, d)
+            qn = q[:, :, start:end].reshape(b*h*n, 1, s, d)
+            kmask = mb[batch_ix, route] & route_valid[:, :, start:end, :, None]
+            kmask = kmask.reshape(b*h*n, keys_per_query)
+            # Avoid undefined softmax for fully padded query blocks; their outputs
+            # will be zeroed before residual use. No real token can attend padding.
+            kmask = kmask.clone()
+            kmask[:, 0] |= ~kmask.any(-1)
+            y = F.scaled_dot_product_attention(qn, kn, vn,
+                    attn_mask=kmask[:, None, None, :],
+                    dropout_p=self.dropout if self.training else 0., is_causal=False)
+            attended.append(y.reshape(b, h, n, s, d))
+        y = torch.cat(attended, dim=2).permute(0, 2, 3, 1, 4).reshape(b, nb*s, dim)
+        y = self.out(y[:, :t])
+        return y * mask[:, :t, None].to(y.dtype)
+
+
+class MoBABlock(nn.Module):
+    def __init__(self, dim, heads, ff_dim, a, dropout=0.1):
+        super().__init__()
+        self.attn = BlockRoutingAttention(dim, heads, a.block_size, a.top_k, dropout, a.route_chunk)
+        self.ln1 = nn.LayerNorm(dim)
+        self.ln2 = nn.LayerNorm(dim)
+        self.drop = nn.Dropout(dropout)
+        self.ff = nn.Sequential(nn.Linear(dim, ff_dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(ff_dim, dim))
+
+    def forward(self, x, mask):
+        x = self.ln1(x + self.drop(self.attn(x, mask)))
+        x = self.ln2(x + self.drop(self.ff(x)))
+        return x * mask.unsqueeze(-1).to(x.dtype)
+
+
+def extend_position_embeddings(embedding, max_length, pad_id):
+    """Keep RoBERTa/Longformer reserved rows and interpolate valid position rows."""
+    old = embedding.weight.detach()
+    reserved = pad_id + 1
+    core = old[reserved:]
+    if core.shape[0] >= max_length:
+        valid = core[:max_length].clone()
+    else:
+        valid = F.interpolate(core.T.unsqueeze(0).float(), size=max_length,
+                              mode='linear', align_corners=True).squeeze(0).T.to(old.dtype)
+    weight = torch.cat([old[:reserved].clone(), valid], dim=0)
+    result = nn.Embedding(weight.shape[0], weight.shape[1], padding_idx=pad_id)
+    with torch.no_grad():
+        result.weight.copy_(weight)
+        result.weight[pad_id].zero_()
+    return result
+
+
+class MoBALongformerEncoder(nn.Module):
+    def __init__(self, a, tokenizer):
+        super().__init__()
+        self.a = a
+        local_depth = {'hybrid': 6, 'longformer': 10, 'moba': 0}[a.encoder]
+        routing_depth = {'hybrid': 4, 'longformer': 0, 'moba': 10}[a.encoder]
+        # Load real pretrained Longformer weights, including position embeddings.
+        # Override attention window before construction, then keep the chosen prefix.
+        cfg = AutoConfig.from_pretrained(a.longformer, local_files_only=a.local_files_only)
+        if cfg.model_type != 'longformer':
+            raise ValueError('The --longformer checkpoint must be a Longformer model.')
+        if cfg.num_hidden_layers < max(local_depth, 1):
+            raise ValueError('Longformer checkpoint does not contain enough layers.')
+        cfg.attention_window = [a.attention_window] * cfg.num_hidden_layers
+        backbone = LongformerModel.from_pretrained(a.longformer, config=cfg,
+                            add_pooling_layer=False, local_files_only=a.local_files_only)
+        codebert = AutoModel.from_pretrained(a.codebert, local_files_only=a.local_files_only)
+        # ONLY copy CodeBERT token embeddings. Its Transformer is never executed.
+        cb = codebert.get_input_embeddings()
+        if cb.embedding_dim != cfg.hidden_size or cb.num_embeddings != len(tokenizer):
+            raise ValueError('CodeBERT token embeddings are incompatible with the tokenizer/Longformer hidden size.')
+        if tokenizer.pad_token_id != cfg.pad_token_id:
+            raise ValueError('Padding token IDs differ between CodeBERT and Longformer.')
+        word = nn.Embedding(cb.num_embeddings, cb.embedding_dim, padding_idx=tokenizer.pad_token_id)
+        if a.no_pretrained_embeddings:
+            nn.init.normal_(word.weight, mean=0.0, std=cfg.initializer_range)
+            with torch.no_grad():
+                word.weight[tokenizer.pad_token_id].zero_()
+        else:
+            with torch.no_grad():
+                word.weight.copy_(cb.weight.detach())
+        del cb, codebert
+        backbone.embeddings.word_embeddings = word
+        backbone.embeddings.position_embeddings = extend_position_embeddings(
+            backbone.embeddings.position_embeddings, a.max_length, cfg.pad_token_id)
+        cfg.max_position_embeddings = backbone.embeddings.position_embeddings.num_embeddings
+        # The embedding buffers (position_ids/token_type_ids) must cover padded length.
+        padded_length = math.ceil(a.max_length / a.attention_window) * a.attention_window
+        buffer_len = max(cfg.max_position_embeddings, padded_length)
+        backbone.embeddings.register_buffer('position_ids', torch.arange(buffer_len).expand((1, -1)), persistent=False)
+        backbone.embeddings.register_buffer('token_type_ids', torch.zeros((1, buffer_len), dtype=torch.long), persistent=False)
+        self.pad_id = cfg.pad_token_id
+        self.dim = cfg.hidden_size
+        self.use_grad_checkpoint = not a.no_gradient_checkpointing
+        if local_depth:
+            backbone.encoder.layer = nn.ModuleList(list(backbone.encoder.layer[:local_depth]))
+            cfg.num_hidden_layers = local_depth
+            cfg.attention_window = cfg.attention_window[:local_depth]
+            if self.use_grad_checkpoint:
+                backbone.gradient_checkpointing_enable()
+            self.local = backbone
+            self.embedding_only = None
+        else:
+            self.embedding_only = backbone.embeddings
+            self.local = None
+            del backbone
+        self.routing = nn.ModuleList([MoBABlock(cfg.hidden_size, cfg.num_attention_heads,
+                                       cfg.intermediate_size, a, cfg.hidden_dropout_prob)
+                                      for _ in range(routing_depth)])
+
+    def forward(self, input_ids, mask):
+        # Explicit positions ensure padded tokens always use the reserved pad row.
+        positions = torch.cumsum(mask.long(), dim=1) * mask.long() + self.pad_id
+        if self.local is not None:
+            output = self.local(input_ids=input_ids, attention_mask=mask.long(),
+                        global_attention_mask=torch.zeros_like(input_ids),
+                        position_ids=positions, return_dict=True)
+            x = output.last_hidden_state
+        else:
+            x = self.embedding_only(input_ids=input_ids, position_ids=positions)
+        x = x * mask.unsqueeze(-1).to(x.dtype)
+        for layer in self.routing:
+            if self.use_grad_checkpoint and self.training:
+                x = checkpoint(layer, x, mask, use_reentrant=False)
+            else:
+                x = layer(x, mask)
+        # Masked mean pooling: include only actual tokens, never padding.
+        # Accumulate in fp32 for long sequences / AMP stability.
+        weights = mask.unsqueeze(-1).float()
+        pooled = (x.float() * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1.)
+        return pooled
+
+
+def projection(dim, dropout):
+    return nn.Sequential(nn.Linear(dim, FUSION_DIM), nn.LayerNorm(FUSION_DIM),
+                         nn.GELU(), nn.Dropout(dropout))
+
+
+class ConfidenceGatedVLM(nn.Module):
+    def __init__(self, a, tokenizer):
+        super().__init__()
+        self.modality, self.fusion = a.modality, a.fusion
+        if a.modality != 'text':
+            self.vit = vit_b_16(weights=ViT_B_16_Weights.DEFAULT)
+            vit_dim = self.vit.heads[0].in_features
+            self.vit.heads = nn.Identity()
+            self.vit_projection = projection(vit_dim, a.dropout)
+            self.vit_classifier = nn.Linear(FUSION_DIM, 2)
+        if a.modality != 'visual':
+            self.code_encoder = MoBALongformerEncoder(a, tokenizer)
+            self.code_projection = projection(self.code_encoder.dim, a.dropout)
+            self.code_classifier = nn.Linear(FUSION_DIM, 2)
+        if a.modality == 'fusion':
+            if a.fusion in ('confidence', 'gated-sum'):
+                self.confidence_gate = nn.Sequential(
+                    nn.Linear(2*FUSION_DIM + 2, 256), nn.LayerNorm(256),
+                    nn.GELU(), nn.Dropout(a.dropout), nn.Linear(256, 64), nn.GELU(), nn.Linear(64, 2))
+            in_dim = 2*FUSION_DIM if a.fusion == 'concat' else FUSION_DIM
+            self.fusion_classifier = nn.Sequential(nn.LayerNorm(in_dim), nn.Dropout(a.dropout),
+                                  nn.Linear(in_dim, 128), nn.GELU(), nn.Dropout(a.dropout), nn.Linear(128, 2))
+
+    def forward(self, images=None, input_ids=None, attention_mask=None):
+        out = {}
+        if self.modality != 'text':
+            v = self.vit_projection(self.vit(images))
+            vl = self.vit_classifier(v)
+            qv = vl.float().softmax(dim=-1).amax(dim=-1, keepdim=True)
+            out.update(vit_logits=vl, vit_confidence=qv)
+        if self.modality != 'visual':
+            c = self.code_projection(self.code_encoder(input_ids, attention_mask))
+            cl = self.code_classifier(c)
+            qc = cl.float().softmax(dim=-1).amax(dim=-1, keepdim=True)
+            out.update(code_logits=cl, code_confidence=qc)
+        if self.modality == 'visual':
+            out['final_logits'] = vl
+        elif self.modality == 'text':
+            out['final_logits'] = cl
+        else:
+            if self.fusion == 'concat':
+                fused = torch.cat((v, c), dim=-1)
+            elif self.fusion == 'fixed':
+                fused = 0.5*v + 0.5*c
+            else:
+                weights = self.confidence_gate(torch.cat([v, c, qv, qc], dim=-1)).float().softmax(-1)
+                wv, wc = weights[:, :1], weights[:, 1:]
+                fused = wv*v + wc*c
+                if self.fusion == 'confidence':
+                    fused = fused + v*c  # original Hadamard interaction
+                out.update(vit_weight=wv, code_weight=wc)
+            out['final_logits'] = self.fusion_classifier(fused)
+        return out
+
+
+def compute_loss(out, labels, criterion, a):
+    loss = criterion(out['final_logits'], labels)
+    if a.modality == 'fusion' and a.aux_weight:
+        loss = loss + a.aux_weight*0.5*(criterion(out['vit_logits'], labels) + criterion(out['code_logits'], labels))
+    return loss
+
+
+def model_inputs(batch, device):
+    return {name: batch[key].to(device, non_blocking=True) if key in batch else None
+            for name, key in [('images', 'image'), ('input_ids', 'input_ids'), ('attention_mask', 'attention_mask')]}
+
+
+def amp_settings(a, device):
+    enabled = device.type == 'cuda' and not a.no_amp
+    dtype = torch.bfloat16 if enabled and torch.cuda.is_bf16_supported() else torch.float16
+    return enabled, dtype
+
+
+def train_epoch(model, loader, criterion, optimizer, scaler, device, a):
+    model.train()
+    amp, amp_dtype = amp_settings(a, device)
+    optimizer.zero_grad(set_to_none=True)
+    loss_sum = 0.
+    n_samples = 0
+    y, pred = [], []
+    for step, batch in enumerate(loader):
+        labels = batch['label'].to(device, non_blocking=True)
+        group_start = (step // a.grad_accum) * a.grad_accum
+        actual_steps = min(a.grad_accum, len(loader) - group_start)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+            out = model(**model_inputs(batch, device))
+            loss = compute_loss(out, labels, criterion, a)
+        if not torch.isfinite(loss):
+            raise FloatingPointError('Non-finite training loss; check inputs or retry with --no-amp.')
+        scaler.scale(loss / actual_steps).backward()
+        if (step + 1) % a.grad_accum == 0 or step + 1 == len(loader):
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+        loss_sum += float(loss.detach()) * labels.numel()
+        n_samples += labels.numel()
+        y.extend(labels.detach().cpu().tolist())
+        pred.extend(out['final_logits'].detach().argmax(-1).cpu().tolist())
+    m = metrics(y, pred, a.hbo_label)
+    return loss_sum / n_samples, m
+
+
+@torch.inference_mode()
+def evaluate(model, loader, device, a, fold):
+    model.eval()
+    rows = []
+    amp, amp_dtype = amp_settings(a, device)
+    for batch in loader:
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+            out = model(**model_inputs(batch, device))
+        prob = out['final_logits'].float().softmax(dim=-1)
+        if not torch.isfinite(prob).all():
+            raise FloatingPointError('Non-finite test/validation probabilities.')
+        probs = prob.cpu().numpy()
+        pred = probs.argmax(axis=1)
+        labels = batch['label'].tolist()
+        optional = {k: out[k].float().cpu().numpy().reshape(-1) for k in
+                    ('vit_weight', 'code_weight', 'vit_confidence', 'code_confidence') if k in out}
+        for i, sample_id in enumerate(batch['sample_id']):
+            record = {'sample_id': int(sample_id), 'filename': batch['image_name'][i],
+                      'family': batch['family'][i], 'fold': int(fold),
+                      'ground_truth': int(labels[i]), 'prediction': int(pred[i]),
+                      'prob_label0': float(probs[i, 0]), 'prob_label1': float(probs[i, 1]),
+                      'hbo_probability': float(probs[i, a.hbo_label])}
+            record.update({k: float(v[i]) for k, v in optional.items()})
+            rows.append(record)
+    result = pd.DataFrame(rows)
+    return metrics(result.ground_truth, result.prediction, a.hbo_label), result
+
+
+def make_loader(df, tokenizer, a, train, seed, device):
+    g = torch.Generator().manual_seed(seed)
+    return DataLoader(BOFDataset(df, a.image_dir, a.modality), batch_size=a.batch_size,
+                      shuffle=train, num_workers=a.num_workers,
+                      collate_fn=Collator(tokenizer, a), generator=g,
+                      pin_memory=device.type == 'cuda', drop_last=False)
+
+
+def atomic_checkpoint(path, payload):
+    tmp = path.with_suffix('.tmp')
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def atomic_csv(path, df):
+    tmp = path.with_suffix('.tmp')
+    df.to_csv(tmp, index=False, encoding='utf-8-sig')
+    os.replace(tmp, path)
+
+
+def show_metrics(prefix, m):
+    print(f"{prefix}: Macro-F1={100*m['macro_f1']:.2f}% "
+          f"Macro-P={100*m['macro_precision']:.2f}% Macro-R={100*m['macro_recall']:.2f}% "
+          f"Accuracy={100*m['accuracy']:.2f}% Weighted-F1={100*m['weighted_f1']:.2f}% "
+          f"HBO-F1={100*m['hbo_f1']:.2f}% HBO-R={100*m['hbo_recall']:.2f}% "
+          f"TP/FP/TN/FN={m['tp']}/{m['fp']}/{m['tn']}/{m['fn']}")
+
+
+def run_identity(a, manifest):
+    # Save configuration & split identity, so eval-only or separate fold launches
+    # cannot silently reuse results from a different model/partition.
+    fields = ['encoder', 'modality', 'fusion', 'no_pretrained_embeddings',
+              'max_length', 'attention_window', 'block_size', 'top_k', 'route_chunk',
+              'batch_size', 'grad_accum', 'epochs', 'lr', 'weight_decay', 'dropout',
+              'aux_weight', 'class_weights', 'seed', 'hbo_label', 'codebert', 'longformer',
+              'no_amp', 'no_gradient_checkpointing', 'label_column', 'code_column', 'group_column']
+    conf = {k: getattr(a, k) for k in fields}
+    conf['excel'] = str(a.excel.resolve())
+    conf['image_dir'] = str(a.image_dir.resolve())
+    conf['manifest_hash'] = hash_text(manifest.to_csv(index=False, lineterminator='\n'))
+    conf['architecture'] = 'codebert_embeddings_6local_4blockroute_v1'
+    # The dataset consists of already materialized code and image pairs. The
+    # manifest fingerprints code/labels/groups; it does not hash image bytes.
+    return conf
+
+
+def run_fold(df, manifest, fold, tokenizer, a, device, run_id):
+    seed_all(a.seed + fold)
+    ti, vi, ei = split_fold(manifest, fold)
+    fold_dir = a.output_dir / f'fold_{fold:02d}'
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    best_path = fold_dir / 'best.pth'
+    log_path = fold_dir / 'training_log.csv'
+    pred_path = fold_dir / 'test_predictions.csv'
+    result_path = fold_dir / 'test_metrics.json'
+    split_info = []
+    for part, ix in [('train', ti), ('validation', vi), ('test', ei)]:
+        ys = df.iloc[ix].label
+        split_info.append({'partition': part, 'samples': int(len(ix)),
+                           'label0': int((ys == 0).sum()), 'label1': int((ys == 1).sum()),
+                           'groups': int(df.iloc[ix].group_id.nunique())})
+    print(f'\n=== Fold {fold} (test={fold}, validation={(fold+1)%N_FOLDS}) ===')
+    print(pd.DataFrame(split_info).to_string(index=False))
+    atomic_csv(fold_dir / 'partition_counts.csv', pd.DataFrame(split_info))
+    # A fresh model per fold; never initialize a training fold using a previously
+    # trained fold's weights. HF/ViT pretrained checkpoints are shared only as
+    # initial weights, not as learned weights from the experiment.
+    model = ConfidenceGatedVLM(a, tokenizer).to(device)
+    test_loader = make_loader(df.iloc[ei], tokenizer, a, False, a.seed+fold, device)
+    if not a.eval_only:
+        train_loader = make_loader(df.iloc[ti], tokenizer, a, True, a.seed+fold, device)
+        val_loader = make_loader(df.iloc[vi], tokenizer, a, False, a.seed+fold, device)
+        criterion = nn.CrossEntropyLoss(weight=torch.tensor(a.class_weights, dtype=torch.float32, device=device))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+        amp, dtype = amp_settings(a, device)
+        scaler = torch.cuda.amp.GradScaler(enabled=amp and dtype == torch.float16)
+        best = -1.
+        history = []
+        # Remove only this fold's prior result markers before retraining; a
+        # crashed run cannot be mistaken for a completed test evaluation.
+        for stale in (result_path, pred_path):
+            if stale.exists():
+                stale.unlink()
+        for epoch in range(1, a.epochs + 1):
+            loss, train_m = train_epoch(model, train_loader, criterion, optimizer, scaler, device, a)
+            val_m, _ = evaluate(model, val_loader, device, a, fold)
+            print(f'Epoch {epoch}/{a.epochs}: loss={loss:.5f} '
+                  f"train Macro-F1={100*train_m['macro_f1']:.2f}% "
+                  f"val Macro-F1={100*val_m['macro_f1']:.2f}%")
+            history.append({'epoch': epoch, 'train_loss': loss,
+                            **{'train_'+k: v for k, v in train_m.items()},
+                            **{'val_'+k: v for k, v in val_m.items()}})
+            atomic_csv(log_path, pd.DataFrame(history))
+            if val_m['macro_f1'] > best:
+                best = val_m['macro_f1']
+                atomic_checkpoint(best_path, {'model': model.state_dict(), 'fold': fold,
+                              'run_identity': run_id, 'epoch': epoch, 'val_macro_f1': best})
+                print('  Saved best validation Macro-F1 checkpoint.')
+        del optimizer, scaler, train_loader, val_loader
+    if not best_path.is_file():
+        raise FileNotFoundError(f'No trained checkpoint for fold {fold}: {best_path}')
+    # Load to CPU first: avoid keeping two full model copies on GPU.
+    saved = torch.load(best_path, map_location='cpu', weights_only=True)
+    if saved['fold'] != fold or saved['run_identity'] != run_id:
+        raise RuntimeError('Checkpoint belongs to another split or model configuration.')
+    model.load_state_dict(saved['model'], strict=True)
+    best_epoch = int(saved['epoch'])
+    best_val = float(saved['val_macro_f1'])
+    del saved
+    test_m, test_pred = evaluate(model, test_loader, device, a, fold)
+    test_m.update(fold=fold, best_epoch=best_epoch, val_macro_f1=best_val)
+    if set(test_pred.sample_id) != set(df.iloc[ei].sample_id) or test_pred.sample_id.duplicated().any():
+        raise AssertionError('Test predictions do not match the held-out fold.')
+    atomic_csv(pred_path, test_pred)
+    write_json(result_path, test_m)
+    show_metrics(f'Fold {fold} held-out test', test_m)
+    del model, test_loader
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+
+
+def aggregate_results(a, manifest):
+    all_metrics = []
+    all_pred = []
+    for k in range(N_FOLDS):
+        fold_dir = a.output_dir / f'fold_{k:02d}'
+        mp, pp = fold_dir / 'test_metrics.json', fold_dir / 'test_predictions.csv'
+        if not (mp.is_file() and pp.is_file()):
+            continue
+        m = read_json(mp)
+        p = pd.read_csv(pp)
+        expected = manifest.loc[manifest.fold == k, ['sample_id', 'label']]
+        check = expected.merge(p[['sample_id', 'ground_truth']], on='sample_id', how='outer', indicator=True)
+        if (len(check) != len(expected) or p.sample_id.duplicated().any()
+             or not check['_merge'].eq('both').all()
+             or not check.label.eq(check.ground_truth).all()
+             or not p.fold.eq(k).all()):
+            raise RuntimeError(f'Invalid or mismatched held-out predictions in fold {k}.')
+        recalculated = metrics(p.ground_truth, p.prediction, a.hbo_label)
+        for key, value in recalculated.items():
+            if key not in m or not math.isclose(m[key], value, rel_tol=1e-9, abs_tol=1e-9):
+                raise RuntimeError(f'Saved metric {key} disagrees with predictions in fold {k}.')
+        all_metrics.append(m)
+        all_pred.append(p)
+    if not all_metrics:
+        return
+    fm = pd.DataFrame(all_metrics).sort_values('fold')
+    pred = pd.concat(all_pred, ignore_index=True).sort_values('sample_id')
+    if pred.sample_id.duplicated().any():
+        raise AssertionError('Duplicate out-of-fold test predictions.')
+    atomic_csv(a.output_dir / 'fold_metrics.csv', fm)
+    atomic_csv(a.output_dir / 'predictions_oof.csv', pred)
+    # Per-fold metrics are calculated independently. Their arithmetic mean (NOT
+    # a pooled confusion matrix) is the 10-fold manuscript metric.
+    names = ['accuracy', 'macro_precision', 'macro_recall', 'macro_f1',
+             'weighted_precision', 'weighted_recall', 'weighted_f1',
+             'hbo_precision', 'hbo_recall', 'hbo_f1']
+    summary = pd.DataFrame([{'metric': name, 'mean_pct': float(100*fm[name].mean()),
+                             'std_pct': float(100*fm[name].std(ddof=1)) if len(fm) > 1 else np.nan,
+                             'completed_folds': len(fm)} for name in names])
+    atomic_csv(a.output_dir / 'cv_summary.csv', summary)
+    pooled = metrics(pred.ground_truth, pred.prediction, a.hbo_label)
+    write_json(a.output_dir / 'pooled_oof_metrics.json', pooled)
+    print(f'\nCompleted folds: {len(fm)}/{N_FOLDS}')
+    print(summary.to_string(index=False, float_format=lambda x: f'{x:.4f}'))
+    show_metrics('Pooled OOF (not fold mean)', pooled)
+    if len(fm) == N_FOLDS:
+        if set(pred.sample_id) != set(manifest.sample_id):
+            raise AssertionError('10-fold OOF predictions must cover each sample exactly once.')
+        print(f"FINAL (10 fold mean ± sample SD): Macro-F1 {100*fm.macro_f1.mean():.2f} ± {100*fm.macro_f1.std(ddof=1):.2f}%")
+    else:
+        print('PARTIAL result only. Run all remaining folds before reporting 10-fold performance.')
+
+
+def self_test():
+    # No pretrained downloads. Tests routing shape, padding isolation and
+    # backward gradients, plus family grouping and metric arithmetic.
+    seed_all(123)
+    a = argparse.Namespace(block_size=4, top_k=2, route_chunk=2)
+    layer = MoBABlock(24, 3, 48, a, dropout=0.0)
+    x = torch.randn(2, 11, 24, requires_grad=True)
+    mask = torch.tensor([[1]*9+[0]*2, [1]*3+[0]*8], dtype=torch.bool)
+    layer.eval()
+    out = layer(x, mask)
+    assert out.shape == x.shape and torch.isfinite(out).all()
+    assert torch.equal(out[~mask], torch.zeros_like(out[~mask]))
+    with torch.no_grad():
+        changed = x.detach().clone()
+        changed[~mask] = 100.0
+        assert torch.allclose(layer(changed, mask)[mask], out.detach()[mask], atol=1e-5)
+    out[mask].square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert layer.attn.qkv.weight.grad is not None
+    standalone = BlockRoutingAttention(24, 3, 4, 0, dropout=0)
+    small = standalone(torch.randn(1, 3, 24), torch.ones(1, 3, dtype=torch.bool))
+    assert small.shape == (1, 3, 24)
+    table = nn.Embedding(12, 8, padding_idx=1)
+    extended = extend_position_embeddings(table, 24, 1)
+    assert extended.num_embeddings == 26 and extended.weight.shape == (26, 8)
+    assert torch.equal(extended.weight[1], torch.zeros(8))
+    groups = group_related(['A', 'A', 'B', 'C'], ['x', 'y', 'y', 'z'])
+    assert groups[0] == groups[1] == groups[2] != groups[3]
+    # Equal-size mixed-label groups ensure each fold has both classes.
+    df = pd.DataFrame({'sample_id': np.arange(1, 201),
+                       'label': [0, 1]*100,
+                       'family': [f'family_{i//2}' for i in range(200)],
+                       'code_hash': [str(i) for i in range(200)],
+                       'group_id': [f'g{i//2}' for i in range(200)]})
+    mf = make_folds(df, 42)
+    seen = []
+    for k in range(N_FOLDS):
+        tr, va, te = split_fold(mf, k)
+        assert not set(tr)&set(va) and not set(tr)&set(te) and not set(va)&set(te)
+        seen.extend(te)
+    assert sorted(seen) == list(range(200))
+    m = metrics([0, 0, 0, 1], [0, 0, 0, 0], 1)
+    assert abs(m['macro_f1'] - 3/7) < 1e-12 and m['hbo_recall'] == 0 and m['accuracy'] == .75
+    print('Self-test passed: sparse routing, padding, gradients, positions, grouping, CV and Macro-F1.')
+
+
+def main():
+    a = parse_args()
+    if a.self_test:
+        self_test()
+        return
+    seed_all(a.seed)
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    df = load_dataset(a)
+    dest = a.output_dir / 'fold_assignments.csv'
+    source = a.fold_file if a.fold_file is not None else dest
+    manifest = make_folds(df, a.seed, source)
+    # If a pre-existing local manifest is present, verify it even when an
+    # external manifest is provided. Never silently replace one split by another.
+    if dest.exists():
+        old = make_folds(df, a.seed, dest)
+        if not old.fold.equals(manifest.fold):
+            raise RuntimeError('Output directory already contains a different fold assignment; use a new output directory.')
+    if not dest.exists():
+        atomic_csv(dest, manifest)
+    if a.fold_file is not None and not a.fold_file.exists():
+        a.fold_file.parent.mkdir(parents=True, exist_ok=True)
+        atomic_csv(a.fold_file, manifest)
+    counts = manifest.groupby(['fold', 'label']).size().unstack(fill_value=0)
+    print('\nFold class counts:\n', counts.to_string())
+    if a.prepare_only:
+        print(f'Validated data and saved fold assignments: {dest}')
+        return
+    conf = run_identity(a, manifest)
+    cfg_path = a.output_dir / 'run_config.json'
+    if cfg_path.exists():
+        if conf != read_json(cfg_path):
+            raise RuntimeError('Output directory has a different run configuration; choose a fresh --output-dir.')
+    elif a.eval_only:
+        raise FileNotFoundError('No run_config.json found for --eval-only.')
+    else:
+        write_json(cfg_path, conf)
+    run_id = hash_text(json.dumps(conf, sort_keys=True, ensure_ascii=False))
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f'Device: {device} | {a.encoder} | modality={a.modality} | max_length={a.max_length}')
+    if device.type != 'cuda' and a.modality != 'visual':
+        warnings.warn('CPU training at long context is likely very slow; GPU recommended.')
+    # Same tokenizer vocabulary as the copied CodeBERT embedding table.
+    tokenizer = AutoTokenizer.from_pretrained(a.codebert, local_files_only=a.local_files_only,
+                                               use_fast=True) if a.modality != 'visual' else None
+    folds = list(range(N_FOLDS)) if a.fold == 'all' else [int(a.fold)]
+    for k in folds:
+        run_fold(df, manifest, k, tokenizer, a, device, run_id)
+        aggregate_results(a, manifest)
+    print(f'Outputs: {a.output_dir}')
+
+
+if __name__ == '__main__':
+    main()
