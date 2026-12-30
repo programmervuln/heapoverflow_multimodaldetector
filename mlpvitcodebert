@@ -1,0 +1,585 @@
+import os
+import random
+import argparse
+
+import pandas as pd
+import numpy as np
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score
+)
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+from torch.utils.data import Dataset, DataLoader
+
+from torchvision import transforms
+from torchvision.models import vit_b_16, ViT_B_16_Weights
+
+from transformers import AutoTokenizer, AutoModel
+
+
+# ============================================================
+# Argument
+# ============================================================
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--eval-only",
+    action="store_true",
+    help="Load best checkpoint and evaluate without training"
+)
+parser.add_argument(
+    "--resume",
+    action="store_true",
+    help="Resume training from BEST_CKPT checkpoint"
+)
+
+args = parser.parse_args()
+
+
+# ============================================================
+# Configuration
+# ============================================================
+
+WORK_DIR = "/zhangliqiang/bufferoverflow"
+
+EXCEL_PATH = os.path.join(
+    WORK_DIR,
+    "sourcecppfixtrun.xlsx"
+)
+
+IMG_DIR = os.path.join(
+    WORK_DIR,
+    "newbof"
+)
+
+BEST_CKPT = os.path.join(
+    WORK_DIR,
+    "vit_codebert_confidence_gate_best.pth"
+)
+
+PRED_CSV = os.path.join(
+    WORK_DIR,
+    "vit_codebert_confidence_gate_prediction.csv"
+)
+
+
+# ============================================================
+# Model configuration
+# ============================================================
+
+CODEBERT_NAME = "microsoft/codebert-base"
+
+NUM_CLASSES = 2
+
+FUSION_DIM = 512
+
+MAX_CODE_LENGTH = 512
+
+
+# ============================================================
+# Training configuration
+# ============================================================
+
+BATCH_SIZE = 4
+
+EPOCHS = 10
+
+LR = 1e-5
+
+WEIGHT_DECAY = 3e-4
+
+DROPOUT = 0.3
+
+AUX_LOSS_WEIGHT = 0.3
+
+SEED = 42
+
+
+# ============================================================
+# Random seed
+# ============================================================
+
+random.seed(SEED)
+
+np.random.seed(SEED)
+
+torch.manual_seed(SEED)
+
+torch.cuda.manual_seed_all(SEED)
+
+if torch.backends.cudnn.is_available():
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+# ============================================================
+# Device
+# ============================================================
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+
+print("=" * 80)
+print("ViT + CodeBERT + Confidence-Gated MLP")
+print("=" * 80)
+
+print(f"Device: {DEVICE}")
+print(f"Dataset: {EXCEL_PATH}")
+print(f"Image directory: {IMG_DIR}")
+print(f"Resume training: {args.resume}")
+print()
+
+
+# ============================================================
+# Dataset
+# ============================================================
+
+class BOFMultimodalDataset(Dataset):
+
+    def __init__(
+        self,
+        df,
+        image_transform,
+        tokenizer,
+        max_length=512
+    ):
+        self.df = df.reset_index(drop=True)
+        self.image_transform = image_transform
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        sample_id = int(row["sample_id"])
+        image_name = f"bof{sample_id}.png"
+        image_path = os.path.join(IMG_DIR, image_name)
+
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Image not found: {image_path}")
+
+        label = int(row["label"])
+        code = str(row["code"])
+        if code.lower() == "nan":
+            code = ""
+
+        from PIL import Image
+        image = Image.open(image_path).convert("RGB")
+        image = self.image_transform(image)
+
+        encoded = self.tokenizer(
+            code,
+            padding="max_length",
+            truncation=True,
+            max_length=self.max_length,
+            return_tensors="pt"
+        )
+
+        input_ids = encoded["input_ids"].squeeze(0)
+        attention_mask = encoded["attention_mask"].squeeze(0)
+
+        return {
+            "image": image,
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "label": torch.tensor(label, dtype=torch.long),
+            "sample_id": sample_id,
+            "image_name": image_name
+        }
+
+
+# ============================================================
+# Load Excel
+# ============================================================
+
+def load_dataset():
+    if not os.path.exists(EXCEL_PATH):
+        raise FileNotFoundError(f"Excel file not found:\n{EXCEL_PATH}")
+
+    df = pd.read_excel(EXCEL_PATH, header=None)
+
+    if df.shape[1] < 2:
+        raise ValueError("Excel file must contain at least two columns.")
+
+    df = df.rename(
+        columns={
+            0: "label",
+            1: "code",
+            2: "program_name"
+        }
+    )
+
+    df["excel_row"] = df.index
+    df["sample_id"] = df["excel_row"] + 1
+
+    df["label"] = pd.to_numeric(df["label"], errors="coerce")
+    df = df[df["label"].isin([0, 1])].copy()
+
+    df["code"] = df["code"].fillna("").astype(str)
+    if "program_name" in df.columns:
+        df["program_name"] = df["program_name"].fillna("").astype(str)
+
+    df = df.reset_index(drop=True)
+
+    print(f"Loaded {len(df)} valid samples.\n")
+    return df
+
+
+# ============================================================
+# Image transformation
+# ============================================================
+
+train_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
+])
+
+eval_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
+])
+
+
+# ============================================================
+# Confidence-Gated Multimodal Model
+# ============================================================
+
+class ConfidenceGatedVLM(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+        print("Loading pretrained ViT-B/16...")
+        self.vit = vit_b_16(weights=ViT_B_16_Weights.DEFAULT)
+        vit_input_dim = self.vit.heads[0].in_features
+        self.vit.heads = nn.Identity()
+
+        self.vit_projection = nn.Sequential(
+            nn.Linear(vit_input_dim, FUSION_DIM),
+            nn.LayerNorm(FUSION_DIM),
+            nn.GELU(),
+            nn.Dropout(DROPOUT)
+        )
+        self.vit_classifier = nn.Linear(FUSION_DIM, NUM_CLASSES)
+
+        print(f"Loading {CODEBERT_NAME}...")
+        self.codebert = AutoModel.from_pretrained(CODEBERT_NAME)
+        codebert_dim = self.codebert.config.hidden_size
+
+        self.code_projection = nn.Sequential(
+            nn.Linear(codebert_dim, FUSION_DIM),
+            nn.LayerNorm(FUSION_DIM),
+            nn.GELU(),
+            nn.Dropout(DROPOUT)
+        )
+        self.code_classifier = nn.Linear(FUSION_DIM, NUM_CLASSES)
+
+        gate_input_dim = FUSION_DIM + FUSION_DIM + 1 + 1
+        self.confidence_gate = nn.Sequential(
+            nn.Linear(gate_input_dim, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(256, 64),
+            nn.GELU(),
+            nn.Linear(64, 2)
+        )
+
+        self.fusion_classifier = nn.Sequential(
+            nn.LayerNorm(FUSION_DIM),
+            nn.Dropout(DROPOUT),
+            nn.Linear(FUSION_DIM, 128),
+            nn.GELU(),
+            nn.Dropout(DROPOUT),
+            nn.Linear(128, NUM_CLASSES)
+        )
+
+    def forward(self, images, input_ids, attention_mask):
+        vit_raw = self.vit(images)
+        vit_feat = self.vit_projection(vit_raw)
+
+        code_outputs = self.codebert(input_ids=input_ids, attention_mask=attention_mask)
+        code_raw = code_outputs.last_hidden_state[:, 0, :]
+        code_feat = self.code_projection(code_raw)
+
+        vit_logits = self.vit_classifier(vit_feat)
+        code_logits = self.code_classifier(code_feat)
+
+        vit_prob = torch.softmax(vit_logits, dim=1)
+        code_prob = torch.softmax(code_logits, dim=1)
+
+        vit_confidence = torch.max(vit_prob, dim=1, keepdim=True).values
+        code_confidence = torch.max(code_prob, dim=1, keepdim=True).values
+
+        gate_input = torch.cat([vit_feat, code_feat, vit_confidence, code_confidence], dim=1)
+        gate_logits = self.confidence_gate(gate_input)
+        gate_weights = torch.softmax(gate_logits, dim=1)
+
+        vit_weight = gate_weights[:, 0:1]
+        code_weight = gate_weights[:, 1:2]
+
+        weighted_vit = vit_weight * vit_feat
+        weighted_code = code_weight * code_feat
+        interaction = vit_feat * code_feat
+        fused_feat = weighted_vit + weighted_code + interaction
+
+        final_logits = self.fusion_classifier(fused_feat)
+
+        return {
+            "final_logits": final_logits,
+            "vit_logits": vit_logits,
+            "code_logits": code_logits,
+            "vit_confidence": vit_confidence,
+            "code_confidence": code_confidence,
+            "vit_weight": vit_weight,
+            "code_weight": code_weight
+        }
+
+
+# ============================================================
+# Loss
+# ============================================================
+
+def compute_loss(outputs, labels, criterion):
+    main_loss = criterion(outputs["final_logits"], labels)
+    vit_loss = criterion(outputs["vit_logits"], labels)
+    code_loss = criterion(outputs["code_logits"], labels)
+    auxiliary_loss = 0.5 * vit_loss + 0.5 * code_loss
+    total_loss = main_loss + AUX_LOSS_WEIGHT * auxiliary_loss
+    return (total_loss, main_loss, vit_loss, code_loss)
+
+
+# ============================================================
+# Training
+# ============================================================
+
+def train(model, train_loader, criterion, optimizer):
+    best_acc = 0.0
+
+    print("=" * 80)
+    print("Training")
+    print("=" * 80)
+
+    for epoch in range(EPOCHS):
+        model.train()
+
+        total_loss = 0.0
+        total_main_loss = 0.0
+        total_vit_loss = 0.0
+        total_code_loss = 0.0
+        total_correct = 0
+        total_samples = 0
+        total_vit_weight = 0.0
+        total_code_weight = 0.0
+
+        for batch in train_loader:
+            images = batch["image"].to(DEVICE)
+            input_ids = batch["input_ids"].to(DEVICE)
+            attention_mask = batch["attention_mask"].to(DEVICE)
+            labels = batch["label"].to(DEVICE)
+
+            optimizer.zero_grad()
+            outputs = model(images, input_ids, attention_mask)
+            loss, main_loss, vit_loss, code_loss = compute_loss(outputs, labels, criterion)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            total_loss += loss.item()
+            total_main_loss += main_loss.item()
+            total_vit_loss += vit_loss.item()
+            total_code_loss += code_loss.item()
+
+            pred = torch.argmax(outputs["final_logits"], dim=1)
+            total_correct += (pred == labels).sum().item()
+            total_samples += labels.size(0)
+
+            total_vit_weight += outputs["vit_weight"].detach().sum().item()
+            total_code_weight += outputs["code_weight"].detach().sum().item()
+
+        epoch_loss = total_loss / len(train_loader)
+        epoch_main_loss = total_main_loss / len(train_loader)
+        epoch_vit_loss = total_vit_loss / len(train_loader)
+        epoch_code_loss = total_code_loss / len(train_loader)
+        train_acc = total_correct / total_samples
+        avg_vit_weight = total_vit_weight / total_samples
+        avg_code_weight = total_code_weight / total_samples
+
+        print(
+            f"Epoch [{epoch + 1:02d}/{EPOCHS:02d}] "
+            f"Loss={epoch_loss:.4f} "
+            f"Main={epoch_main_loss:.4f} "
+            f"ViT={epoch_vit_loss:.4f} "
+            f"CodeBERT={epoch_code_loss:.4f} "
+            f"Acc={train_acc:.4f} "
+            f"W_ViT={avg_vit_weight:.4f} "
+            f"W_CodeBERT={avg_code_weight:.4f}"
+        )
+
+        if train_acc > best_acc:
+            best_acc = train_acc
+            torch.save(model.state_dict(), BEST_CKPT)
+            print("  Best checkpoint saved.")
+
+    print(f"\nTraining completed. Best accuracy: {best_acc:.4f}\n")
+    return best_acc
+
+
+# ============================================================
+# Evaluation
+# ============================================================
+
+def evaluate(model, eval_loader):
+    model.eval()
+
+    all_true = []
+    all_pred = []
+    all_filenames = []
+    all_vit_weights = []
+    all_code_weights = []
+    all_vit_conf = []
+    all_code_conf = []
+
+    with torch.no_grad():
+        for batch in eval_loader:
+            images = batch["image"].to(DEVICE)
+            input_ids = batch["input_ids"].to(DEVICE)
+            attention_mask = batch["attention_mask"].to(DEVICE)
+            labels = batch["label"].to(DEVICE)
+
+            outputs = model(images, input_ids, attention_mask)
+            pred = torch.argmax(outputs["final_logits"], dim=1)
+
+            all_true.extend(labels.cpu().numpy().tolist())
+            all_pred.extend(pred.cpu().numpy().tolist())
+            all_filenames.extend(batch["image_name"])
+
+            all_vit_weights.extend(outputs["vit_weight"].cpu().numpy().reshape(-1).tolist())
+            all_code_weights.extend(outputs["code_weight"].cpu().numpy().reshape(-1).tolist())
+            all_vit_conf.extend(outputs["vit_confidence"].cpu().numpy().reshape(-1).tolist())
+            all_code_conf.extend(outputs["code_confidence"].cpu().numpy().reshape(-1).tolist())
+
+    accuracy = accuracy_score(all_true, all_pred)
+    precision = precision_score(all_true, all_pred, average="weighted", zero_division=0)
+    recall = recall_score(all_true, all_pred, average="weighted", zero_division=0)
+    f1 = f1_score(all_true, all_pred, average="weighted", zero_division=0)
+
+    result_df = pd.DataFrame({
+        "filename": all_filenames,
+        "ground_truth": all_true,
+        "prediction": all_pred,
+        "vit_weight": all_vit_weights,
+        "codebert_weight": all_code_weights,
+        "vit_confidence": all_vit_conf,
+        "codebert_confidence": all_code_conf
+    })
+    result_df.to_csv(PRED_CSV, index=False, encoding="utf-8-sig")
+
+    print("=" * 80)
+    print("Evaluation Performance")
+    print("=" * 80)
+    print(f"Accuracy : {accuracy:.4f}")
+    print(f"Precision: {precision:.4f}")
+    print(f"Recall   : {recall:.4f}")
+    print(f"F1-score : {f1:.4f}\n")
+
+    print("=" * 80)
+    print("Confidence-Gated Fusion")
+    print("=" * 80)
+    print(f"Average ViT weight: {np.mean(all_vit_weights):.4f}")
+    print(f"Average CodeBERT weight: {np.mean(all_code_weights):.4f}")
+    print(f"Average ViT confidence: {np.mean(all_vit_conf):.4f}")
+    print(f"Average CodeBERT confidence: {np.mean(all_code_conf):.4f}\n")
+
+    print(f"Prediction file: {PRED_CSV}\n")
+    return accuracy
+
+
+# ============================================================
+# Main
+# ============================================================
+
+def main():
+    df = load_dataset()
+    print("Loading CodeBERT tokenizer...")
+    tokenizer = AutoTokenizer.from_pretrained(CODEBERT_NAME)
+
+    ds_train = BOFMultimodalDataset(
+        df=df,
+        image_transform=train_transform,
+        tokenizer=tokenizer,
+        max_length=MAX_CODE_LENGTH
+    )
+    ds_eval = BOFMultimodalDataset(
+        df=df,
+        image_transform=eval_transform,
+        tokenizer=tokenizer,
+        max_length=MAX_CODE_LENGTH
+    )
+
+    train_loader = DataLoader(
+        ds_train,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=torch.cuda.is_available()
+    )
+    eval_loader = DataLoader(
+        ds_eval,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=torch.cuda.is_available()
+    )
+
+    model = ConfidenceGatedVLM().to(DEVICE)
+
+    class_weights = torch.tensor([1.0, 1.3], dtype=torch.float32, device=DEVICE)
+    criterion = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+
+    # ========== Resume from checkpoint ==========
+    if args.resume:
+        if not os.path.exists(BEST_CKPT):
+            raise FileNotFoundError(f"Resume failed! Checkpoint not found: {BEST_CKPT}")
+        print(f"Resume training, loading weights from {BEST_CKPT}")
+        checkpoint = torch.load(BEST_CKPT, map_location=DEVICE)
+        model.load_state_dict(checkpoint)
+        print("Model weights loaded, continue training.\n")
+
+    if not args.eval_only:
+        train(model=model, train_loader=train_loader, criterion=criterion, optimizer=optimizer)
+
+    # Load best checkpoint for final evaluation
+    if not os.path.exists(BEST_CKPT):
+        raise FileNotFoundError(f"Checkpoint not found:\n{BEST_CKPT}\n\nRun training first without --eval-only.")
+    print("Loading best checkpoint...")
+    checkpoint = torch.load(BEST_CKPT, map_location=DEVICE)
+    model.load_state_dict(checkpoint)
+
+    evaluate(model=model, eval_loader=eval_loader)
+
+
+# ============================================================
+# Entry
+# ============================================================
+
+if __name__ == "__main__":
+    main()
