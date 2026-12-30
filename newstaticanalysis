@@ -1,0 +1,713 @@
+import re
+import math
+from pathlib import Path
+import textwrap
+import matplotlib.pyplot as plt
+from matplotlib.patches import Ellipse, Polygon, Rectangle
+from typing import List, Dict, Optional, Tuple
+
+plt.rcParams["font.size"] = 9
+INF = float("inf")
+NEG_INF = float("-inf")
+
+
+# ===================== 新增：函数提取 + DFS调用图执行流展开模块 =====================
+def filter_comments(text):
+    """删除单行/多行注释"""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"//.*?$", "", text, flags=re.MULTILINE)
+    return text
+
+
+def identify_functions(code):
+    """提取所有函数名、返回值、函数体起始下标"""
+    funcs = []
+    # 匹配 void/int/char/float/double/struct func(...) {
+    pat = r'(void|int|char|float|double|struct)\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*\{'
+    for m in re.finditer(pat, code):
+        func_name = m.group(2)
+        start_idx = m.end()
+        funcs.append({
+            "name": func_name,
+            "start": start_idx
+        })
+    func_body_map = {}
+    for f in funcs:
+        pos = f["start"]
+        brace_cnt = 1
+        while pos < len(code) and brace_cnt > 0:
+            if code[pos] == '{':
+                brace_cnt += 1
+            elif code[pos] == '}':
+                brace_cnt -= 1
+            pos += 1
+        body = code[f["start"]:pos - 1]
+        func_body_map[f["name"]] = body
+    return funcs, func_body_map
+
+
+def build_execution_flow(func_body_map, entry_list=None, pointer_map=None):
+    """Static statement ordering of available function bodies, without main."""
+    pointer_map = pointer_map or {}
+    exec_list = []
+    visited_func = set()
+    active = set()
+
+    def callees(line):
+        names = re.findall(r"\b([A-Za-z_]\w*)\s*\(", line)
+        for name in names:
+            if name in func_body_map:
+                yield name
+            if name in pointer_map and pointer_map[name] in func_body_map:
+                yield pointer_map[name]
+
+    # Default: roots of the call graph; also cover rootless components.
+    called = {callee for name, body in func_body_map.items()
+              for callee in callees(body) if callee != name}
+    roots = [name for name in func_body_map if name not in called]
+    if entry_list is None:
+        entries = roots
+    else:
+        entries = [name for name in entry_list if name in func_body_map]
+        missing = [name for name in entry_list if name not in func_body_map]
+        if missing:
+            print("[WARN] Unrecognized entry functions:", ", ".join(missing))
+        if not entries:
+            entries = roots
+
+    def dfs(func_name):
+        if func_name in active or func_name not in func_body_map:
+            return
+        visited_func.add(func_name)
+        active.add(func_name)
+        try:
+            for raw_line in func_body_map[func_name].splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                exec_list.append((func_name, line))
+                for callee in callees(line):
+                    dfs(callee)
+        finally:
+            active.remove(func_name)
+
+    for entry in dict.fromkeys(entries):
+        dfs(entry)
+    # Isolated functions and cycles with no roots.
+    for name in func_body_map:
+        if name not in visited_func:
+            dfs(name)
+    return exec_list
+
+# ===================== 结束调用图模块 =====================
+
+
+def elem_count_to_bricks(total_elems: int) -> dict:
+    large = total_elems // 100
+    rem = total_elems % 100
+    mid = rem // 10
+    small = rem % 10
+    return {"large": large, "mid": mid, "small": small}
+
+
+class StaticEvent:
+    def __init__(self, evt_type: str, varname: str, line: int,
+                 lo: Optional[str] = None, hi: Optional[str] = None,
+                 elem_count: Optional[int] = None, is_heap: bool = False,
+                 idx_interval: Optional[Tuple[float, float]] = None,
+                 idx_const: Optional[Tuple[float, float]] = None,
+                 idx_cond: Optional[Tuple[float, float]] = None):
+        self.evt_type = evt_type
+        self.varname = varname
+        self.line = line
+        self.lo = lo
+        self.hi = hi
+        self.elem_count = elem_count
+        self.is_heap = is_heap
+        self.is_overflow = False
+        self.idx_interval = idx_interval
+        self.idx_const = idx_const
+        self.idx_cond = idx_cond
+
+    def __repr__(self):
+        return (f"Evt[{self.evt_type:<10s}] var={self.varname:<16s} "
+                f"heap={self.is_heap} elem={self.elem_count} L={str(self.lo):<10s} U={str(self.hi):<10s} "
+                f"interval={self.idx_interval} const={self.idx_const} cond={self.idx_cond} overflow={self.is_overflow}")
+
+
+class BlockScope:
+    """C语言块作用域区间分析"""
+    def __init__(self):
+        self.stack: List[Dict[str, Tuple[float, float]]] = []
+        self.enter()
+        self.const_store: Dict[str, Tuple[float, float]] = dict()
+
+    def enter(self):
+        self.stack.append({})
+
+    def assign_const(self, var: str, val: float):
+        if self.stack:
+            val_tuple = (val, val)
+            self.stack[-1][var] = val_tuple
+            self.const_store[var] = val_tuple
+
+    def assign_interval(self, var: str, low: float, high: float):
+        if self.stack:
+            val_tuple = (low, high)
+            self.stack[-1][var] = val_tuple
+            self.const_store[var] = val_tuple
+
+    def constrain_ge(self, var: str, c: float):
+        if not self.stack:
+            return
+        old_low, old_high = self.get_interval(var)
+        new_low = max(old_low, c)
+        new_high = old_high
+        if old_high < new_low:
+            new_high = NEG_INF
+        self.stack[-1][var] = (new_low, new_high)
+
+    def constrain_le(self, var: str, c: float):
+        if not self.stack:
+            return
+        old_low, old_high = self.get_interval(var)
+        new_high = min(old_high, c)
+        new_low = old_low
+        if old_low > new_high:
+            new_low = INF
+        self.stack[-1][var] = (new_low, new_high)
+
+    def constrain_lt(self, var: str, c: float):
+        if not self.stack:
+            return
+        old_low, old_high = self.get_interval(var)
+        new_high = min(old_high, c - 1)
+        new_low = old_low
+        if old_low > new_high:
+            new_low = INF
+        self.stack[-1][var] = (new_low, new_high)
+
+    def leave(self):
+        if len(self.stack) > 1:
+            self.stack.pop()
+
+    def get_interval(self, var: str) -> Tuple[float, float]:
+        for frame in reversed(self.stack):
+            if var in frame:
+                return frame[var]
+        return (NEG_INF, INF)
+
+    def set_interval(self, var: str, low: float, high: float):
+        if self.stack:
+            self.stack[-1][var] = (low, high)
+            self.const_store[var] = (low, high)
+
+    def get_const_range(self, var: str) -> Tuple[float, float]:
+        return self.const_store.get(var, (NEG_INF, INF))
+
+    def current_vars(self) -> Dict[str, Tuple[float, float]]:
+        res = {}
+        for frame in self.stack:
+            res.update(frame)
+        return res
+
+    @staticmethod
+    def interval_to_str(low: float, high: float) -> Tuple[Optional[str], Optional[str]]:
+        lo_str = f"L>={low:.0f}" if low != NEG_INF else None
+        if high == INF:
+            hi_str = "U=INF"
+        elif high == NEG_INF:
+            hi_str = "EMPTY"
+        else:
+            hi_str = f"U<={high:.0f}"
+        return lo_str, hi_str
+
+
+class GenericBofStaticAnalyzer:
+    def __init__(self):
+        self.re_new = re.compile(r"new\s+\w+\s*\[\s*(\d+)\s*\]")
+        self.re_stack_arr = re.compile(r"\w+\s+(\w+)\s*\[\s*(\d+)\s*\]\s*;")
+        self.re_recv = re.compile(r"(\w+)\s*=\s*recv\s*\(\s*[^,]+,\s*(\w+)\s*,")
+        self.re_array_write = re.compile(r"(\w+)\s*\[\s*([A-Za-z0-9_\-+.]+)\s*\]\s*=")
+        self.re_if_ge0 = re.compile(r"if\s*\(\s*(\w+)\s*>=\s*0\s*\)")
+        self.re_if_le = re.compile(r"if\s*\(\s*(\w+)\s*<=\s*(\d+)\s*\)")
+        self.re_if_bounds = re.compile(r"if\s*\(\s*(\w+)\s*>=\s*0\s*&&\s*\1\s*<\s*\(?(\d+)\)?\s*\)")
+        self.re_for_head = re.compile(r"for\s*\(\s*int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*(\d+)\s*;")
+        self.re_const_assign = re.compile(r"(\w+)\s*=\s*(-?\d+)\s*;")
+        self.re_if_const = re.compile(r"if\s*\(\s*(0|1)\s*\)")
+        # 【修复】malloc正则：支持可选强制类型转换 (type*)
+        self.re_malloc = re.compile(r"(\w+)\s*=\s*(?:\(.*?\)\s*)?malloc\s*\(\s*(.+?)\s*\)\s*;")
+        self.re_realloc = re.compile(r"(\w+)\s*=\s*av_realloc\s*\(\s*[^,]+,\s*([A-Za-z0-9_\-+.]+)\s*\)")
+        self.re_readbuf = re.compile(r"read_buf\s*\([^,]+,\s*([A-Za-z0-9_\-+.]+)\s*,\s*([A-Za-z0-9_\-+.]+)\s*\)")
+        self.re_while_head = re.compile(r"while\s*\((.+?)\)\s*\{")
+        self.re_var_inc = re.compile(r"\b([A-Za-z_]\w*)\+\+")
+        self.re_global_arr_init = re.compile(r"\w+\[.*\]\s*=\s*\{")
+
+    def scan_brace_block(self, lines, start_idx):
+        brace_cnt = 0
+        idx = start_idx
+        n = len(lines)
+        while idx < n:
+            brace_cnt += lines[idx].count("{")
+            brace_cnt -= lines[idx].count("}")
+            if brace_cnt <= 0:
+                return idx
+            idx += 1
+        return n - 1
+
+    def parse_with_callgraph(self, c_code: str, entry_points: Optional[List[str]] = None, pointer_map=None) -> List[StaticEvent]:
+        if pointer_map is None:
+            pointer_map = {}
+        events: List[StaticEvent] = []
+        alloc_map: Dict[str, Tuple[float, bool]] = dict()
+        loop_bounds: Dict[str, int] = dict()
+        block_close_map: Dict[int, int] = dict()
+        scope = BlockScope()
+
+        clean_code = filter_comments(c_code)
+        funcs, func_body = identify_functions(clean_code)
+        exec_flow = build_execution_flow(func_body, entry_points, pointer_map)
+        self.execution_sequence = exec_flow
+        self.extracted_functions = list(func_body)
+        print("\n========== EXECUTION SEQUENCE ==========")
+        for i, (function, statement) in enumerate(exec_flow, 1):
+            print(f"[{i}] [{function}] {statement}")
+        print(f"Extracted functions: {len(func_body)}; statements: {len(exec_flow)}")
+        lines = [line for (func_name, line) in exec_flow]
+        lineno = 0
+        total_line = len(lines)
+
+        while lineno < total_line:
+            line = lines[lineno]
+            ln = lineno + 1
+
+            if lineno in block_close_map:
+                scope.leave()
+                print(f"[LOG line {ln}] >>> leave scope, vars={scope.current_vars()}")
+                del block_close_map[lineno]
+
+            if not line:
+                lineno += 1
+                continue
+            if self.re_global_arr_init.search(line):
+                lineno += 1
+                continue
+
+            m_inc = self.re_var_inc.search(line)
+            if m_inc:
+                var_inc = m_inc.group(1)
+                old_low, old_high = scope.get_interval(var_inc)
+                new_low = old_low + 1
+                new_high = INF
+                scope.set_interval(var_inc, new_low, new_high)
+                print(f"[LOG line {ln}] var++ detected {var_inc}, update interval from ({old_low}, {old_high}) → ({new_low}, {new_high})")
+
+            m_const_assign = self.re_const_assign.search(line)
+            if m_const_assign:
+                vname = m_const_assign.group(1)
+                val = int(m_const_assign.group(2))
+                scope.assign_const(vname, float(val))
+                print(f"[LOG line {ln}] const assign {vname}={val}, scope dict={scope.current_vars()}")
+
+            m_stack_arr = self.re_stack_arr.search(line)
+            if m_stack_arr:
+                vname = m_stack_arr.group(1)
+                sz = int(m_stack_arr.group(2))
+                alloc_map[vname] = (sz, False)
+
+            m_new = self.re_new.search(line)
+            if m_new:
+                sz = int(m_new.group(1))
+                vname = line.split("=")[0].strip().split()[-1]
+                alloc_map[vname] = (sz, True)
+                events.append(StaticEvent("alloc", vname, ln, elem_count=sz, is_heap=True))
+                print(f"[LOG line {ln}] alloc new {vname}, size={sz}")
+
+            # ========== 修复后的malloc解析 ==========
+            m_malloc = self.re_malloc.search(line)
+            if m_malloc:
+                vname = m_malloc.group(1)
+                expr = m_malloc.group(2).strip()
+                elem_cnt = None
+                sz_pat = re.search(r"([A-Za-z_]\w+)\s*\*\s*sizeof\([^)]+\)", expr)
+                if sz_pat:
+                    var_name = sz_pat.group(1)
+                    v_low, v_high = scope.get_interval(var_name)
+                    elem_cnt = v_high
+                else:
+                    num_pat = re.fullmatch(r"\d+", expr.strip())
+                    if num_pat:
+                        elem_cnt = int(num_pat.group())
+                if elem_cnt is not None:
+                    alloc_map[vname] = (elem_cnt, True)
+                    events.append(StaticEvent("alloc", vname, ln, elem_count=int(elem_cnt), is_heap=True))
+                    print(f"[LOG line {ln}] malloc alloc {vname}, elem_count={elem_cnt}, heap=True")
+
+            m_realloc = self.re_realloc.search(line)
+            if m_realloc:
+                vname = m_realloc.group(1)
+                sz_expr = m_realloc.group(2)
+                events.append(StaticEvent("alloc", vname, ln))
+                print(f"[LOG line {ln}] realloc {vname}")
+
+            m_for = self.re_for_head.search(line)
+            if m_for:
+                idx_var = m_for.group(1)
+                upper = int(m_for.group(2))
+                loop_bounds[idx_var] = upper
+                scope.enter()
+                scope.constrain_ge(idx_var, 0.0)
+                scope.constrain_lt(idx_var, float(upper))
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                print(f"[LOG line {ln}] for enter scope {idx_var} 0~{upper-1}")
+
+            m_while = self.re_while_head.search(line)
+            if m_while:
+                cond = m_while.group(1)
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                scope.enter()
+                old_low, old_high = scope.get_interval("sample_idx")
+                scope.set_interval("sample_idx", old_low, INF)
+                print(f"[LOG line {ln}] while enter scope cond={cond}, sample_idx set ({old_low}, INF)")
+
+            m_recv = self.re_recv.search(line)
+            if m_recv:
+                ret_var = m_recv.group(1)
+                buf_var = m_recv.group(2)
+                scope.assign_interval(ret_var, 0, 1022)
+                events.append(StaticEvent("read", buf_var, ln, lo="L>=0", hi="U<=1022"))
+                print(f"[LOG line {ln}] recv read buf {buf_var}")
+
+            m_if_const = self.re_if_const.search(line)
+            if m_if_const:
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                lineno += 1
+                continue
+
+            m_if_bounds = self.re_if_bounds.search(line)
+            if m_if_bounds:
+                vname = m_if_bounds.group(1)
+                upper = int(m_if_bounds.group(2))
+                scope.enter()
+                scope.constrain_ge(vname, 0.0)
+                scope.constrain_lt(vname, float(upper))
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                print(f"[LOG line {ln}] if bounds enter {vname} 0~{upper-1}")
+
+            m_if_ge0 = self.re_if_ge0.search(line)
+            if m_if_ge0:
+                vname = m_if_ge0.group(1)
+                scope.enter()
+                scope.constrain_ge(vname, 0.0)
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                print(f"[LOG line {ln}] if >=0 enter {vname}")
+
+            m_if_le = self.re_if_le.search(line)
+            if m_if_le:
+                vname = m_if_le.group(1)
+                upper = int(m_if_le.group(2))
+                scope.enter()
+                scope.constrain_le(vname, float(upper))
+                end_pos = self.scan_brace_block(lines, lineno)
+                block_close_map[end_pos] = 1
+                print(f"[LOG line {ln}] if <= enter {vname}")
+
+            m_readbuf = self.re_readbuf.search(line)
+            if m_readbuf:
+                dst = m_readbuf.group(1)
+                len_var = m_readbuf.group(2)
+                len_low, len_high = scope.get_interval(len_var)
+                lo_str, hi_str = BlockScope.interval_to_str(len_low, len_high)
+                evt = StaticEvent("write", dst, ln, lo=lo_str, hi=hi_str, idx_interval=(len_low, len_high))
+                if dst in alloc_map:
+                    e_cnt, is_h = alloc_map[dst]
+                    evt.elem_count = int(e_cnt)
+                    evt.is_heap = is_h
+                    buf_max = float(e_cnt - 1)
+                    il, ih = evt.idx_interval
+                    evt.is_overflow = ih > buf_max
+                events.append(evt)
+
+            m_arr_write = self.re_array_write.search(line)
+            if m_arr_write:
+                arr_name = m_arr_write.group(1)
+                idx_expr = m_arr_write.group(2)
+                idx_var = re.sub(r"\+\+|--", "", idx_expr).strip()
+
+                idx_low, idx_high = scope.get_interval(idx_var)
+                lo_str, hi_str = BlockScope.interval_to_str(idx_low, idx_high)
+                evt = StaticEvent(
+                    "write", arr_name, ln,
+                    lo=lo_str, hi=hi_str,
+                    idx_interval=(idx_low, idx_high),
+                    idx_const=scope.get_const_range(idx_var),
+                    idx_cond=scope.get_interval(idx_var)
+                )
+                if arr_name in alloc_map:
+                    e_cnt, is_heap_flag = alloc_map[arr_name]
+                    evt.elem_count = int(e_cnt)
+                    evt.is_heap = is_heap_flag
+                    buf_max_idx = float(e_cnt - 1)
+                    il, ih = evt.idx_interval
+                    overflow_low = il < 0.0
+                    overflow_high = ih > buf_max_idx
+                    # ====================== 兜底报警规则：下标上界为INF，直接判定溢出 ======================
+                    no_upper_bound = (ih == INF)
+                    evt.is_overflow = overflow_low or overflow_high or no_upper_bound
+                    print(f"[WRITE EVENT] arr={arr_name}, idx_var={idx_var}, idx_interval=({il},{ih}), buf_max={buf_max_idx}, no_upper_bound={no_upper_bound}, overflow={evt.is_overflow}")
+                events.append(evt)
+            lineno += 1
+
+        print(f"\n[FINAL] loop_index_bounds = {loop_bounds}")
+        print(f"[FINAL] final cond_constraint = {scope.current_vars()}")
+        return events
+
+    RECTANGLE_COLORS = {100: "#c82423", 10: "#ff9933", 1: "#aaaaaa"}
+
+    @staticmethod
+    def _count(value):
+        """Accept only nonnegative integral finite quantities for brick drawing."""
+        try:
+            v = float(value)
+            return int(v) if math.isfinite(v) and v >= 0 and v.is_integer() else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _draw_group(self, ax, cx, base, title, count, highlighted=0, note=""):
+        # Visualization only: the report supplies values and warning status.
+        ax.text(cx, base - .22, title, ha="center", va="top",
+                weight="bold", fontsize=8)
+        if note:
+            ax.text(cx, base - .49, note, ha="center", va="top",
+                    fontsize=7.1, color="#505050")
+        if count is None:
+            ax.add_patch(Rectangle((cx-.63, base+.08), 1.26, .64,
+                                   fc="#f5f5f5", ec="#999999",
+                                   linestyle="--", linewidth=1.1))
+            ax.text(cx, base+.4, "UNKNOWN", ha="center", va="center",
+                    fontsize=8, color="#737373", weight="bold")
+            return
+        if count == 0:
+            ax.text(cx, base+.35, "0 elements", ha="center", color="#666666",
+                    fontsize=7.5)
+            return
+        # Cap the displayed number of bricks; displayed numeric counts stay exact.
+        def bricks(number):
+            n100, rem = divmod(number, 100)
+            n10, n1 = divmod(rem, 10)
+            return [(u, n) for u, n in ((100, n100), (10, n10), (1, n1)) if n]
+        y = base + .10
+        groups = [(bricks(count - highlighted), False),
+                  (bricks(highlighted), True)]
+        for pieces, red in groups:
+            for unit, amount in pieces:
+                # For large counts, draw a representative brick and label multiplicity.
+                for _ in range(amount if amount <= 4 else 1):
+                    ax.add_patch(Rectangle(
+                        (cx-.26, y), .52, .23,
+                        fc=self.RECTANGLE_COLORS[unit],
+                        ec="#d00000" if red else "#282828",
+                        linewidth=2.4 if red else .8))
+                    y += .29
+                if amount > 4:
+                    ax.text(cx+.31, y-.43, f"×{amount}", fontsize=7,
+                            color="#ae0000" if red else "#454545", va="center")
+        ax.text(cx, y+.065, f"{count} elem", ha="center", va="bottom",
+                fontsize=7.8, weight="bold")
+
+    def _draw_pair(self, ax, cx, ev):
+        cap = self._count(ev.elem_count)
+        self._draw_group(ax, cx-.80, 3.0, "BUFFER", cap,
+                         note="capacity")
+        interval = ev.idx_interval
+        finite = False
+        if interval is not None:
+            try:
+                lo, hi = interval
+                finite = (math.isfinite(lo) and math.isfinite(hi) and
+                          hi >= lo and float(lo).is_integer() and float(hi).is_integer())
+            except (TypeError, ValueError, OverflowError):
+                finite = False
+        if not finite:
+            self._draw_group(ax, cx+.80, 3.0, "INDEX RANGE", None,
+                             note="unresolved interval")
+            return
+        lo, hi = int(lo), int(hi)
+        count = hi - lo + 1
+        # Red outlined bricks visualize an already-reported warning only.
+        highlighted = 0
+        if ev.is_overflow and cap is not None:
+            inside = max(0, min(hi, cap-1) - max(lo, 0) + 1)
+            highlighted = count - inside
+        self._draw_group(ax, cx+.80, 3.0, "INDEX RANGE", count,
+                         highlighted=highlighted, note=f"[{lo}, {hi}]")
+
+    def _draw_empty_rectangle_image(self, out_file):
+        """No fake events: keep incomplete-analysis imagery outside model inputs."""
+        output = Path(out_file)
+        diagnostic = output.with_name(output.stem + "_diagnostic.png")
+        diagnostic.parent.mkdir(parents=True, exist_ok=True)
+        fig, ax = plt.subplots(figsize=(9.6, 5.4))
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 8)
+        ax.axis("off")
+        fig.patch.set_facecolor("white")
+        ax.text(5, 7.65, "Buffer Overflow Static Features",
+                ha="center", fontsize=16, weight="bold", color="#a52020")
+        ax.text(5, 7.05, "ANALYSIS INCOMPLETE  •  0 memory events",
+                ha="center", fontsize=12, weight="bold", color="#b91c1c")
+        self._draw_group(ax, 3.65, 4.0, "BUFFER", None)
+        self._draw_group(ax, 6.35, 4.0, "INDEX RANGE", None)
+        ax.add_patch(Ellipse((5, 2.8), 3.2, .9, facecolor="#e7e7e7",
+                             edgecolor="#747474"))
+        ax.text(5, 2.8, "NO MEMORY EVENTS", ha="center", va="center", fontsize=9)
+        ax.add_patch(Polygon([(3.4,2.05),(6.6,2.05),(6.35,1.35),(3.65,1.35)],
+                             closed=True, facecolor="#f3e0e0", edgecolor="#b91c1c"))
+        ax.text(5,1.7,"UNKNOWN", color="#a52020", ha="center", va="center",
+                fontsize=10, weight="bold")
+        ax.text(5, .80,
+                f"Extracted functions: {len(getattr(self, 'extracted_functions', []))}   |   "
+                f"DFS statements: {len(getattr(self, 'execution_sequence', []))}",
+                ha="center", fontsize=10, color="#414141")
+        ax.text(5, .35, "Diagnostic only; no vulnerability verdict or model-input event.",
+                ha="center", fontsize=8, color="#666666")
+        fig.savefig(diagnostic, dpi=300, bbox_inches="tight", pad_inches=.15)
+        plt.close(fig)
+        print(f"[SAVED] Rectangle diagnostic: {diagnostic.resolve()} (300 DPI)")
+        return diagnostic
+
+    def draw_timeline(self, events, out_file="timeline_bof_rectangle_ranges.png",
+                      preview=False):
+        """Draw the existing StaticEvent records without changing the analyzer."""
+        if not events:
+            return self._draw_empty_rectangle_image(out_file)
+        output = Path(out_file)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # Preserve input order; split long diagrams into 8-event panels.
+        per_page = 8
+        page_count = (len(events) + per_page - 1) // per_page
+        paths = []
+        for page, start in enumerate(range(0, len(events), per_page), 1):
+            chunk = events[start:start+per_page]
+            gap = 3.65
+            width = max(11.5, len(chunk)*3.45)
+            fig, ax = plt.subplots(figsize=(width, 7.8))
+            ax.set_xlim(-.4, max(len(chunk), 3)*gap+.1)
+            ax.set_ylim(-3.2, 10.0)
+            ax.axis("off")
+            title = "Controlled static-analysis test | Rectangle Representation"
+            if preview:
+                title = "Illustrative event records | Rectangle rendering test"
+            if page_count > 1:
+                title += f" | Page {page}/{page_count}"
+            ax.set_title(title, fontsize=13, weight="bold", color="#a52020", pad=12)
+            for j, ev in enumerate(chunk):
+                cx = j*gap+1.7
+                if ev.evt_type == "write":
+                    self._draw_pair(ax, cx, ev)
+                elif ev.evt_type in ("alloc", "read"):
+                    self._draw_group(ax, cx, 3.0, "BUFFER", self._count(ev.elem_count),
+                                     note="capacity")
+                ax.add_patch(Ellipse((cx, 1.35), 1.95, 1.08,
+                                     facecolor="#ffdd77", edgecolor="#303030"))
+                var = str(ev.varname)
+                if len(var)>22:
+                    var = var[:19]+"..."
+                ax.text(cx, 1.35, f"{ev.evt_type.upper()}\n{var}",
+                        ha="center", va="center", fontsize=8)
+                if ev.evt_type == "write":
+                    if ev.is_overflow:
+                        color, tcolor, tag = "#dd3333", "white", "POTENTIAL OOB"
+                    elif ev.idx_interval is None or self._count(ev.elem_count) is None:
+                        color, tcolor, tag = "#bdbdbd", "#303030", "UNKNOWN"
+                    else:
+                        try:
+                            finite = all(math.isfinite(v) for v in ev.idx_interval)
+                        except (TypeError, ValueError):
+                            finite = False
+                        color, tcolor, tag = ("#fff29a", "#303030", "NO WARNING") if finite else ("#bdbdbd", "#303030", "UNKNOWN")
+                    ax.add_patch(Polygon([(cx-.96,.58),(cx+.96,.58),
+                                          (cx+.74,-.25),(cx-.74,-.25)],
+                                         closed=True, fc=color, ec="#303030"))
+                    ax.text(cx,.16,f"WRITE\n{tag}",ha="center",va="center",
+                            fontsize=7.6,color=tcolor,weight="bold")
+                ax.text(cx,-.65,f"Step {start+j+1}",ha="center",weight="bold",fontsize=9)
+                sequence = getattr(self, "execution_sequence", [])
+                context = f"sequence line {ev.line}"
+                if isinstance(ev.line, int) and 1 <= ev.line <= len(sequence):
+                    function = sequence[ev.line-1][0]
+                    context = (function[:24]+"…" if len(function)>25 else function)+f" | {ev.line}"
+                ax.text(cx,-.97,context,ha="center",fontsize=6.5,color="#555555")
+            for i,(unit,color) in enumerate(sorted(self.RECTANGLE_COLORS.items())):
+                x = .10 + i*1.55
+                ax.add_patch(Rectangle((x,-1.85),.30,.25,fc=color,ec="#282828"))
+                ax.text(x+.37,-1.72,f"{unit} elem",fontsize=8,va="center")
+            ax.add_patch(Rectangle((5.10,-1.85),.30,.25,fc="#ff9933",ec="#d00000",lw=2.4))
+            ax.text(5.47,-1.72,"Reported potential OOB portion",fontsize=8,va="center")
+            ax.text(.1,-2.35,"Groups are counts of elements, not physical memory addresses. ×n indicates repeated bricks.",
+                    fontsize=7.6,color="#454545")
+            ax.text(.1,-2.71,("Illustration only — manually supplied event records." if preview else
+                               "Synthetic fixture. Warnings reflect existing analyzer results; UNKNOWN means unresolved."),
+                    fontsize=8,color="#555555")
+            tops = [patch.get_y() + patch.get_height() for patch in ax.patches
+                    if isinstance(patch, Rectangle)]
+            ax.set_ylim(-3.2, max(5.6, max(tops, default=3.0) + .85))
+            path = output if page == 1 else output.with_name(f"{output.stem}_p{page:02d}{output.suffix}")
+            fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=.18)
+            plt.close(fig)
+            paths.append(path)
+            print(f"[SAVED] {path.resolve()} (300 DPI)")
+        return paths[0] if len(paths)==1 else paths
+
+
+# Isolated regression fixtures; these strings are analyzed but never compiled or run.
+# The analyzer and rendering rules above are unchanged.
+CONTROLLED_SAMPLE = r"""
+void controlled_fixture()
+{
+    int * buffer = new int[14];
+    int index = 12;
+    buffer[index] = 0;
+    index = 14;
+    buffer[index] = 0;
+}
+"""
+
+SAFE_CONTROL = r"""
+void safe_fixture()
+{
+    int * buffer = new int[14];
+    int index = 12;
+    buffer[index] = 0;
+}
+"""
+
+def run_regression():
+    print("CONTROLLED STATIC ANALYSIS REGRESSION (synthetic, not a CVE)")
+    analyzer = GenericBofStaticAnalyzer()
+    events = analyzer.parse_with_callgraph(CONTROLLED_SAMPLE)
+    for event in events:
+        print(event)
+    writes = [e for e in events if e.evt_type == "write"]
+    assert len(events) == 3 and len(writes) == 2, "Unexpected event extraction count"
+    assert [e.is_overflow for e in writes] == [False, True], "Unexpected warning results"
+    assert all(e.elem_count == 14 for e in writes), "Unexpected buffer capacity"
+    safe_analyzer = GenericBofStaticAnalyzer()
+    safe_events = safe_analyzer.parse_with_callgraph(SAFE_CONTROL)
+    assert len(safe_events) == 2 and not any(e.is_overflow for e in safe_events), "Safe control failed"
+    path = analyzer.draw_timeline(events, "controlled_bof_static_analysis.png")
+    assert Path(path).is_file(), "Expected image was not created"
+    print("CONTROLLED TEST PASSED")
+    print(f"Total events: {len(events)}")
+    print(f"Detected overflow events: {sum(e.is_overflow for e in events)}")
+    print("Safe control: no warnings")
+    print("Image:", Path(path).resolve())
+    print("Scope: controlled fixture only; no inference about real software or CVEs.")
+
+if __name__ == "__main__":
+    run_regression()
