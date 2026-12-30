@@ -1,0 +1,1267 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Interprocedural, rectangle-based Heap Overflow analyzer.
+
+The DFS/function-expansion workflow is adapted from the supplied UAF program.
+The visualization deliberately retains the Heap Overflow rectangle design:
+100/10/1-element rectangles, BUFFER and INDEX RANGE groups, red outlines for
+possible out-of-buffer regions, and trapezoid status markers.
+
+This is a lightweight, pattern-based analyzer, not a complete C/C++ parser or
+sound static analyzer. It approximates lexical call order and loop ranges; it
+does not resolve all C semantics, aliases, path feasibility, or runtime values.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import math
+import operator
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Ellipse, Polygon, Rectangle
+
+INF = float("inf")
+NINF = float("-inf")
+Interval = Tuple[float, float]
+
+plt.rcParams["font.size"] = 8
+plt.rcParams["axes.unicode_minus"] = False
+
+TYPE_SIZE = {
+    "_Bool": 1, "bool": 1, "char": 1, "signed char": 1, "unsigned char": 1,
+    "int8_t": 1, "uint8_t": 1,
+    "short": 2, "short int": 2, "int16_t": 2, "uint16_t": 2,
+    "int": 4, "unsigned": 4, "unsigned int": 4, "int32_t": 4, "uint32_t": 4,
+    "float": 4, "long": 8, "long int": 8, "long long": 8,
+    "int64_t": 8, "uint64_t": 8, "double": 8, "size_t": 8,
+    "uintptr_t": 8, "intptr_t": 8,
+}
+
+BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.Div: operator.truediv,
+    ast.Mod: operator.mod,
+}
+
+UNWANTED_CALLS = {
+    "if", "for", "while", "switch", "sizeof", "return", "catch",
+    "alignof", "_Alignof", "typeof", "__typeof__",
+}
+
+
+@dataclass
+class FunctionDef:
+    name: str
+    return_type: str
+    parameters: List[str]
+    start: int
+    body_start: int
+    body_end: int
+    start_line: int
+    end_line: int
+
+
+@dataclass
+class SequenceItem:
+    text: str
+    function: str
+    line: int
+    call_stack: Tuple[str, ...]
+    sequence_position: int = 0
+
+
+@dataclass
+class Buffer:
+    name: str
+    capacity: int
+    kind: str
+    c_type: str
+    element_size: int = 1
+    line: Optional[int] = None
+
+
+@dataclass
+class Region:
+    function: str
+    start_line: int
+    end_line: int
+    var: str
+    low: float
+    high: float
+    kind: str
+
+
+@dataclass
+class Event:
+    kind: str
+    var: str
+    line: int
+    function: str = ""
+    call_stack: Tuple[str, ...] = ()
+    buffer_size: Optional[int] = None
+    buffer_kind: Optional[str] = None
+    index_var: Optional[str] = None
+    index_range: Optional[Interval] = None
+    write_length: Optional[str] = None
+    status: str = "UNKNOWN"
+    reason: str = ""
+
+    def __repr__(self) -> str:
+        return (
+            f"Evt[{self.kind:<5}] {self.var:<22} "
+            f"index={self.index_var!s:<18} range={self.index_range!s:<20} "
+            f"size={self.buffer_size!s:<6} status={self.status:<14} "
+            f"{self.function}:{self.line} {self.reason}"
+        )
+
+
+def strip_comments(code: str) -> str:
+    """Remove C comments while preserving newline positions."""
+    code = re.sub(
+        r"/\*.*?\*/",
+        lambda m: "\n" * m.group(0).count("\n"),
+        code,
+        flags=re.S,
+    )
+    # This lightweight pass does not attempt to distinguish // inside strings.
+    return re.sub(r"//[^\n]*", "", code)
+
+
+def find_matching_brace(code: str, open_pos: int) -> int:
+    """Return the matching closing brace, ignoring braces in quoted strings."""
+    depth = 0
+    quote: Optional[str] = None
+    escaped = False
+    for i in range(open_pos, len(code)):
+        ch = code[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(code) - 1
+
+
+def identify_functions(code: str) -> List[FunctionDef]:
+    """Identify common C/C++ function definitions using signatures + brace matching."""
+    pattern = re.compile(
+        r"(?m)^[ \t]*(?:(?:static|inline|extern|const|volatile|__inline__|__forceinline)\s+)*"
+        r"(?P<ret>(?:(?:unsigned|signed)\s+)?(?:struct\s+\w+|[A-Za-z_]\w*))"
+        r"(?:\s*\*+\s*|\s+)"
+        r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>[^;{}]*)\)\s*\{"
+    )
+    functions: List[FunctionDef] = []
+    seen = set()
+    for match in pattern.finditer(code):
+        name = match.group("name")
+        if name in {"if", "for", "while", "switch", "sizeof"}:
+            continue
+        open_brace = match.end() - 1
+        close_brace = find_matching_brace(code, open_brace)
+        if close_brace < open_brace:
+            continue
+        params_text = match.group("params").strip()
+        params = [p.strip() for p in params_text.split(",") if p.strip() and p.strip() != "void"]
+        start_line = code.count("\n", 0, match.start()) + 1
+        end_line = code.count("\n", 0, close_brace) + 1
+        if (name, match.start()) in seen:
+            continue
+        seen.add((name, match.start()))
+        functions.append(
+            FunctionDef(
+                name=name,
+                return_type=match.group("ret").strip(),
+                parameters=params,
+                start=match.start(),
+                body_start=open_brace + 1,
+                body_end=close_brace,
+                start_line=start_line,
+                end_line=end_line,
+            )
+        )
+    return functions
+
+
+def split_function_statements(code: str, start: int, end: int) -> List[Tuple[str, int]]:
+    """Split a function body at top-level semicolons/braces; keep source line numbers."""
+    body = code[start:end]
+    result: List[Tuple[str, int]] = []
+    segment_start = 0
+    paren = 0
+    bracket = 0
+    quote: Optional[str] = None
+    escaped = False
+
+    def emit(a: int, b: int) -> None:
+        raw = body[a:b].strip()
+        if raw:
+            line = code.count("\n", 0, start + a) + 1
+            result.append((raw, line))
+
+    for i, ch in enumerate(body):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif paren == 0 and bracket == 0 and ch == ";":
+            emit(segment_start, i + 1)
+            segment_start = i + 1
+        elif paren == 0 and bracket == 0 and ch == "{":
+            emit(segment_start, i + 1)
+            segment_start = i + 1
+        elif paren == 0 and bracket == 0 and ch == "}":
+            emit(segment_start, i)
+            segment_start = i + 1
+    emit(segment_start, len(body))
+    return result
+
+
+def find_defined_calls(statement: str, function_names: set) -> List[Tuple[int, str]]:
+    clean = re.sub(r'"(?:\\.|[^"\\])*"', '""', statement)
+    clean = re.sub(r"'(?:\\.|[^'\\])*'", "''", clean)
+    calls = []
+    for match in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", clean):
+        name = match.group(1)
+        if name in function_names and name not in UNWANTED_CALLS:
+            calls.append((match.start(), name))
+    # Inner calls are expanded before their enclosing calls (e.g., foo(bar())).
+    return sorted(calls, key=lambda item: item[0], reverse=True)
+
+
+def infer_entry_points(code: str, functions: Sequence[FunctionDef]) -> List[str]:
+    if not functions:
+        return []
+    names = {f.name for f in functions}
+    if "main" in names:
+        return ["main"]
+    called = set()
+    for func in functions:
+        body = code[func.body_start:func.body_end]
+        called.update(name for _, name in find_defined_calls(body, names) if name != func.name)
+    roots = [f.name for f in functions if f.name not in called]
+    return roots or [f.name for f in functions]
+
+
+def extract_execution_sequence(
+    code: str,
+    functions: Sequence[FunctionDef],
+    entry_points: Optional[Sequence[str]] = None,
+    max_depth: int = 24,
+    max_expanded_calls: int = 5000,
+) -> List[SequenceItem]:
+    """DFS-expand defined function calls, using a path-local recursion guard.
+
+    Unlike a global visited set, the path-local call stack permits a function to
+    be expanded again at a different call site/context. Recursive cycles are
+    recorded as markers and not expanded indefinitely.
+    """
+    function_map = {f.name: f for f in functions}
+    names = set(function_map)
+    roots = list(entry_points) if entry_points else infer_entry_points(code, functions)
+    sequence: List[SequenceItem] = []
+    expanded_calls = 0
+
+    def visit(func_name: str, stack: Tuple[str, ...]) -> None:
+        nonlocal expanded_calls
+        func = function_map.get(func_name)
+        if func is None:
+            print(f"[DFS-WARN] entry/callee not found: {func_name}")
+            return
+        if len(stack) >= max_depth:
+            sequence.append(
+                SequenceItem(f"/* DFS depth limit reached at {func_name} */", func_name,
+                             func.start_line, stack + (func_name,))
+            )
+            print(f"[DFS-LIMIT] maximum call depth reached at {func_name}")
+            return
+
+        current_stack = stack + (func_name,)
+        statements = split_function_statements(code, func.body_start, func.body_end)
+        for statement, line in statements:
+            if not statement:
+                continue
+            calls = find_defined_calls(statement, names)
+            for _, callee in calls:
+                expanded_calls += 1
+                if expanded_calls > max_expanded_calls:
+                    sequence.append(
+                        SequenceItem("/* DFS call expansion limit reached */", func_name,
+                                     line, current_stack)
+                    )
+                    print("[DFS-LIMIT] maximum expanded-call count reached")
+                    return
+                sequence.append(SequenceItem(f"CALL {callee}()", func_name, line, current_stack))
+                if callee in current_stack:
+                    sequence.append(
+                        SequenceItem(f"/* recursive call skipped: {callee} */", callee,
+                                     line, current_stack + (callee,))
+                    )
+                    print(f"[DFS-RECURSION] {func_name} -> {callee}; skipped repeated stack frame")
+                    continue
+                visit(callee, current_stack)
+            # Keep the caller statement after the callee expansion. This preserves
+            # the order of common RHS calls such as dst[i] = helper(), approximately.
+            sequence.append(SequenceItem(statement, func_name, line, current_stack))
+
+    for root in roots:
+        print(f"[DFS-ENTRY] {root}")
+        visit(root, ())
+
+    for pos, item in enumerate(sequence, 1):
+        item.sequence_position = pos
+    return sequence
+
+
+def macros_from(code: str) -> Dict[str, str]:
+    return {
+        m.group(1): m.group(2).strip()
+        for m in re.finditer(r"^\s*#\s*define\s+(\w+)\s+(.+?)\s*$", code, re.M)
+    }
+
+
+def normalize_type(type_name: str) -> str:
+    t = re.sub(r"\b(const|volatile|signed|unsigned)\b", "", type_name)
+    t = re.sub(r"\s*[*&]+\s*", "", t)
+    return " ".join(t.split()).strip()
+
+
+def sizeof_replacements(expr: str, type_sizes: Dict[str, int]) -> str:
+    def repl(match: re.Match) -> str:
+        raw = match.group(1).strip()
+        t = normalize_type(raw)
+        return str(type_sizes.get(t, TYPE_SIZE.get(t, 1)))
+    return re.sub(r"sizeof\s*\(\s*([^()]*)\s*\)", repl, expr)
+
+
+def expand_macros(expr: str, macros: Dict[str, str], seen: Optional[set] = None) -> Optional[str]:
+    seen = set() if seen is None else set(seen)
+    out = expr
+    for _ in range(20):
+        changed = False
+        for name, value in macros.items():
+            if re.search(rf"\b{re.escape(name)}\b", out):
+                if name in seen:
+                    return None
+                seen.add(name)
+                out_new = re.sub(rf"\b{re.escape(name)}\b", f"({value})", out)
+                if out_new != out:
+                    out = out_new
+                    changed = True
+        if not changed:
+            break
+    return out
+
+
+def prepare_numeric_expr(expr: str, macros: Dict[str, str], type_sizes: Dict[str, int]) -> Optional[str]:
+    expr = expr.strip().rstrip(";")
+    expr = sizeof_replacements(expr, type_sizes)
+    expr = expand_macros(expr, macros)
+    if expr is None:
+        return None
+    # Remove common C integer suffixes: 10U, 20UL, 4LL.
+    expr = re.sub(r"\b(\d+)(?:[uU](?:[lL]{1,2})?|[lL]{1,2}[uU]?)\b", r"\1", expr)
+    return expr
+
+
+def safe_eval(expr: str, macros: Dict[str, str], type_sizes: Dict[str, int]) -> Optional[int]:
+    prepared = prepare_numeric_expr(expr, macros, type_sizes)
+    if prepared is None:
+        return None
+    try:
+        root = ast.parse(prepared, mode="eval").body
+        def ev(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                value = ev(node.operand)
+                return value if isinstance(node.op, ast.UAdd) else -value
+            if isinstance(node, ast.BinOp) and type(node.op) in BIN_OPS:
+                left, right = ev(node.left), ev(node.right)
+                if isinstance(node.op, (ast.Div, ast.FloorDiv)) and right == 0:
+                    raise ValueError("division by zero")
+                return BIN_OPS[type(node.op)](left, right)
+            raise ValueError("unsupported expression")
+        value = ev(root)
+        return int(value) if math.isfinite(float(value)) else None
+    except Exception:
+        return None
+
+
+def interval_add(a: Interval, b: Interval) -> Interval:
+    return a[0] + b[0], a[1] + b[1]
+
+
+def interval_sub(a: Interval, b: Interval) -> Interval:
+    return a[0] - b[1], a[1] - b[0]
+
+
+def interval_mul(a: Interval, b: Interval) -> Interval:
+    if a == (0, 0) or b == (0, 0):
+        return 0.0, 0.0
+    values = []
+    for x in a:
+        for y in b:
+            value = x * y
+            if math.isnan(value):
+                value = 0.0 if x == 0 or y == 0 else (INF if (x > 0) == (y > 0) else NINF)
+            values.append(value)
+    return min(values), max(values)
+
+
+def eval_interval(
+    expr: str,
+    env: Dict[str, Interval],
+    macros: Dict[str, str],
+    type_sizes: Dict[str, int],
+) -> Interval:
+    prepared = prepare_numeric_expr(expr, macros, type_sizes)
+    if prepared is None:
+        return NINF, INF
+    try:
+        root = ast.parse(prepared, mode="eval").body
+        def ev(node) -> Interval:
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                v = float(node.value)
+                return v, v
+            if isinstance(node, ast.Name):
+                return env.get(node.id, (NINF, INF))
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                lo, hi = ev(node.operand)
+                return (lo, hi) if isinstance(node.op, ast.UAdd) else (-hi, -lo)
+            if isinstance(node, ast.BinOp):
+                left, right = ev(node.left), ev(node.right)
+                if isinstance(node.op, ast.Add):
+                    return interval_add(left, right)
+                if isinstance(node.op, ast.Sub):
+                    return interval_sub(left, right)
+                if isinstance(node.op, ast.Mult):
+                    return interval_mul(left, right)
+                if isinstance(node.op, (ast.Div, ast.FloorDiv)):
+                    if right[0] == right[1] and right[0] not in (0, INF, NINF):
+                        return left[0] / right[0], left[1] / right[0]
+                if isinstance(node.op, ast.Mod):
+                    if right[0] == right[1] and right[0] > 0:
+                        return 0.0, right[0] - 1
+            raise ValueError("unsupported interval expression")
+        result = ev(root)
+        if math.isnan(result[0]) or math.isnan(result[1]):
+            return NINF, INF
+        return result
+    except Exception:
+        return NINF, INF
+
+
+def find_block_end_line(code: str, open_brace_pos: int) -> int:
+    close_pos = find_matching_brace(code, open_brace_pos)
+    return code.count("\n", 0, close_pos) + 1
+
+
+def parse_loop_region(
+    function: FunctionDef,
+    code: str,
+    match: re.Match,
+    macros: Dict[str, str],
+    type_sizes: Dict[str, int],
+) -> Optional[Region]:
+    header = match.group(1)
+    parts = header.split(";")
+    if len(parts) != 3:
+        return None
+    init, condition, step = [p.strip() for p in parts]
+    init_match = re.search(r"(?:[A-Za-z_]\w*(?:\s*\*+)?\s+)*([A-Za-z_]\w*)\s*=\s*(.+)$", init)
+    cond_match = re.match(r"([A-Za-z_]\w*)\s*(<=|<|>=|>|!=)\s*(.+)$", condition)
+    if not init_match or not cond_match:
+        return None
+    var, init_expr = init_match.group(1), init_match.group(2).strip()
+    cond_var, op, bound_expr = cond_match.groups()
+    if cond_var != var:
+        return None
+    init_value = safe_eval(init_expr, macros, type_sizes)
+    bound_value = safe_eval(bound_expr, macros, type_sizes)
+    decrement = bool(re.search(r"--\s*" + re.escape(var) + r"|" + re.escape(var) + r"\s*--|" + re.escape(var) + r"\s*-=" , step))
+    increment = bool(re.search(r"\+\+\s*" + re.escape(var) + r"|" + re.escape(var) + r"\s*\+\+|" + re.escape(var) + r"\s*\+=" , step))
+
+    if op in ("<", "<="):
+        low = float(init_value) if init_value is not None else NINF
+        high = float(bound_value - (1 if op == "<" else 0)) if bound_value is not None else INF
+        if decrement:
+            # A descending loop with an upper-bound condition is unusual; keep conservative.
+            low = NINF if init_value is None else min(low, float(bound_value or init_value))
+            high = float(init_value) if init_value is not None else INF
+    elif op in (">=", ">"):
+        low = float(bound_value + (1 if op == ">" else 0)) if bound_value is not None else NINF
+        high = float(init_value) if init_value is not None else INF
+        if increment:
+            high = INF
+            low = float(init_value) if init_value is not None else NINF
+    else:
+        low, high = (float(init_value), float(init_value)) if init_value is not None else (NINF, INF)
+
+    open_brace = code.find("{", match.end())
+    close_paren = code.find(")", match.start(), match.end())
+    # Only use a brace belonging to this for statement, before the next semicolon.
+    if open_brace >= 0 and (close_paren < 0 or open_brace < close_paren + 80):
+        end_line = find_block_end_line(code, open_brace)
+    else:
+        end_line = code.count("\n", 0, match.end()) + 1
+    start_line = code.count("\n", 0, match.start()) + 1
+    return Region(function.name, start_line, end_line, var, low, high, "for")
+
+
+def extract_regions(code: str, functions: Sequence[FunctionDef], macros: Dict[str, str], type_sizes: Dict[str, int]) -> List[Region]:
+    regions: List[Region] = []
+    for func in functions:
+        body = code[func.body_start:func.body_end]
+        for match in re.finditer(r"\bfor\s*\(([^)]*)\)", body, re.S):
+            # Convert the body-relative match back to a full-source match.
+            absolute_start = func.body_start + match.start()
+            absolute_end = func.body_start + match.end()
+            fake = re.match(r"(?s)(.*)", code[absolute_start:absolute_end])
+            if not fake:
+                continue
+            # parse_loop_region expects full-source positions for brace lookup.
+            class MatchProxy:
+                def __init__(self, m, start, end):
+                    self._m, self._start, self._end = m, start, end
+                def group(self, n):
+                    return self._m.group(n)
+                def start(self):
+                    return self._start
+                def end(self):
+                    return self._end
+            proxy = MatchProxy(match, absolute_start, absolute_end)
+            region = parse_loop_region(func, code, proxy, macros, type_sizes)
+            if region:
+                regions.append(region)
+
+        # Simple constant if-guards: if (i >= 0 && i < N) { ... }
+        for match in re.finditer(r"\bif\s*\(\s*([A-Za-z_]\w*)\s*>=\s*(-?\d+)\s*&&\s*\1\s*(<|<=)\s*([^)&]+)\)", body):
+            var, low_s, op, high_expr = match.groups()
+            high = safe_eval(high_expr, macros, type_sizes)
+            if high is None:
+                hi = INF
+            else:
+                hi = float(high - (1 if op == "<" else 0))
+            absolute = func.body_start + match.start()
+            open_brace = code.find("{", func.body_start + match.end())
+            end_line = find_block_end_line(code, open_brace) if open_brace >= 0 else code.count("\n", 0, func.body_start + match.end()) + 1
+            regions.append(
+                Region(func.name, code.count("\n", 0, absolute) + 1, end_line,
+                       var, float(low_s), hi, "if-bounds")
+            )
+    return regions
+
+
+def split_call_arguments(text: str) -> List[str]:
+    args, start = [], 0
+    depth_paren = depth_bracket = depth_brace = 0
+    quote = None
+    escaped = False
+    for i, ch in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(": depth_paren += 1
+        elif ch == ")": depth_paren -= 1
+        elif ch == "[": depth_bracket += 1
+        elif ch == "]": depth_bracket -= 1
+        elif ch == "{": depth_brace += 1
+        elif ch == "}": depth_brace -= 1
+        elif ch == "," and depth_paren == depth_bracket == depth_brace == 0:
+            args.append(text[start:i].strip())
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def extract_call(statement: str, name: str) -> Optional[List[str]]:
+    match = re.search(rf"\b{re.escape(name)}\s*\(", statement)
+    if not match:
+        return None
+    open_pos = statement.find("(", match.start())
+    depth = 0
+    quote = None
+    escaped = False
+    for i in range(open_pos, len(statement)):
+        ch = statement[i]
+        if quote:
+            if escaped: escaped = False
+            elif ch == "\\": escaped = True
+            elif ch == quote: quote = None
+            continue
+        if ch in ("'", '"'): quote = ch
+        elif ch == "(": depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return split_call_arguments(statement[open_pos + 1:i])
+    return None
+
+
+def array_declaration_buffers(code: str, macros: Dict[str, str], type_sizes: Dict[str, int]) -> Dict[str, Buffer]:
+    buffers: Dict[str, Buffer] = {}
+    array_pattern = re.compile(
+        r"\b(?P<type>(?:struct\s+\w+|[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)?))\s+"
+        r"(?:\*+\s*)?(?P<name>[A-Za-z_]\w*)\s*\[\s*(?P<size>[^\]]+)\s*\]"
+    )
+    for match in array_pattern.finditer(code):
+        type_name = normalize_type(match.group("type"))
+        name = match.group("name")
+        capacity = safe_eval(match.group("size"), macros, type_sizes)
+        if capacity is None or capacity <= 0:
+            continue
+        elem_size = type_sizes.get(type_name, TYPE_SIZE.get(type_name, 1))
+        line = code.count("\n", 0, match.start()) + 1
+        # Keep the first declaration for a name; later local declarations may shadow it.
+        buffers.setdefault(name, Buffer(name, capacity, "array", type_name, elem_size, line))
+    return buffers
+
+
+def matching_paren_end(text: str, open_pos: int) -> int:
+    depth = 0
+    quote = None
+    escaped = False
+    for i in range(open_pos, len(text)):
+        ch = text[i]
+        if quote:
+            if escaped: escaped = False
+            elif ch == "\\": escaped = True
+            elif ch == quote: quote = None
+            continue
+        if ch in ("'", '\"'):
+            quote = ch
+        elif ch == "(": depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def allocation_buffers(code: str, buffers: Dict[str, Buffer], macros: Dict[str, str], type_sizes: Dict[str, int]) -> None:
+    malloc_pattern = re.compile(r"\b(?P<fn>malloc|calloc|realloc)\s*\(")
+    for match in malloc_pattern.finditer(code):
+        fn = match.group("fn")
+        open_pos = code.find("(", match.start())
+        close_pos = matching_paren_end(code, open_pos)
+        if close_pos < 0:
+            continue
+        args = split_call_arguments(code[open_pos + 1:close_pos])
+        # Find the assignment immediately preceding this allocation call.
+        stmt_start = max(code.rfind(";", 0, match.start()), code.rfind("{", 0, match.start()),
+                         code.rfind("}", 0, match.start())) + 1
+        prefix = code[stmt_start:match.start()]
+        assign = re.search(r"([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?$", prefix.strip())
+        if not assign:
+            continue
+        var = assign.group(1)
+        if not args:
+            continue
+        c_type = "char"
+        elem_size = 1
+        # Infer pointee type from a nearby declaration/cast.
+        prefix = code[max(0, match.start() - 100):match.start()]
+        cast = re.search(r"\(\s*([A-Za-z_]\w*(?:_t)?)\s*\*+\s*\)\s*$", prefix)
+        decl = re.search(r"([A-Za-z_]\w*(?:_t)?)\s*\*+\s*$", prefix)
+        inferred = cast.group(1) if cast else (decl.group(1) if decl else "char")
+        c_type = normalize_type(inferred)
+        elem_size = type_sizes.get(c_type, TYPE_SIZE.get(c_type, 1))
+
+        capacity: Optional[int] = None
+        if fn == "calloc" and len(args) >= 2:
+            count = safe_eval(args[0], macros, type_sizes)
+            unit = safe_eval(args[1], macros, type_sizes)
+            if count is not None and unit is not None:
+                if re.search(r"sizeof\s*\(", args[1]):
+                    capacity = count
+                    sizeof_match = re.search(r"sizeof\s*\(\s*([^()]*)\s*\)", args[1])
+                    if sizeof_match:
+                        c_type = normalize_type(sizeof_match.group(1))
+                        elem_size = type_sizes.get(c_type, TYPE_SIZE.get(c_type, 1))
+                elif unit > 0:
+                    capacity = (count * unit) // max(1, elem_size)
+        else:
+            bytes_count = safe_eval(args[0], macros, type_sizes)
+            if bytes_count is not None:
+                sizeof_match = re.search(r"sizeof\s*\(\s*([^()]*)\s*\)", args[0])
+                if sizeof_match:
+                    c_type = normalize_type(sizeof_match.group(1))
+                    elem_size = type_sizes.get(c_type, TYPE_SIZE.get(c_type, 1))
+                    prepared = prepare_numeric_expr(args[0], macros, type_sizes)
+                    # safe_eval already converted sizeof; divide byte count by element size.
+                    capacity = bytes_count // max(1, elem_size)
+                else:
+                    capacity = bytes_count // max(1, elem_size)
+        if capacity is not None and capacity > 0:
+            buffers[var] = Buffer(var, capacity, "heap", c_type, elem_size,
+                                  code.count("\n", 0, match.start()) + 1)
+
+    new_pattern = re.compile(
+        r"(?P<var>[A-Za-z_]\w*)\s*=\s*new\s+(?P<type>[A-Za-z_]\w*)\s*\[\s*(?P<count>[^\]]+)\s*\]"
+    )
+    for match in new_pattern.finditer(code):
+        count = safe_eval(match.group("count"), macros, type_sizes)
+        if count and count > 0:
+            t = normalize_type(match.group("type"))
+            buffers[match.group("var")] = Buffer(
+                match.group("var"), count, "heap", t,
+                type_sizes.get(t, TYPE_SIZE.get(t, 1)),
+                code.count("\n", 0, match.start()) + 1,
+            )
+
+
+def resolve_buffer(base: str, buffers: Dict[str, Buffer]) -> Optional[Buffer]:
+    clean = base.strip().lstrip("&").strip()
+    clean = re.sub(r"\s+", "", clean)
+    if clean in buffers:
+        return buffers[clean]
+    # mp3->pcm_buffer / obj.pcm_buffer resolves to the declared field name.
+    field_name = re.split(r"->|\.", clean)[-1]
+    return buffers.get(field_name)
+
+
+def parse_indexed_target(expr: str) -> Tuple[Optional[str], str]:
+    match = re.search(
+        r"&?\s*(?P<base>[A-Za-z_]\w*(?:(?:\s*->\s*|\s*\.\s*)[A-Za-z_]\w*)*)"
+        r"\s*\[\s*(?P<idx>[^\]]+)\s*\]",
+        expr,
+    )
+    if match:
+        return re.sub(r"\s+", "", match.group("base")), match.group("idx").strip()
+    simple = re.match(r"\s*&?\s*([A-Za-z_]\w*)\s*$", expr)
+    if simple:
+        return simple.group(1), "0"
+    return None, "?"
+
+
+def status_for_access(index_range: Interval, buffer_size: Optional[int], length_range: Interval = (1.0, 1.0)) -> Tuple[str, str, Optional[Interval]]:
+    if buffer_size is None:
+        return "UNKNOWN", "buffer capacity unknown", None
+    lo, hi = index_range
+    len_lo, len_hi = length_range
+    if lo == NINF and hi == INF:
+        return "UNKNOWN", "index interval unconstrained", None
+    if lo > hi:
+        return "UNKNOWN", "inconsistent/empty interval; review path", None
+    if len_lo == NINF or len_hi == INF:
+        if lo < 0 or lo >= buffer_size or hi >= buffer_size:
+            return "POTENTIAL_OOB", f"starting index may exceed valid range [0, {buffer_size - 1}]", (lo, INF)
+        return "UNKNOWN", "write length is not bounded", (lo, INF)
+    final_range = (lo, hi + len_hi - 1)
+    final_lo, final_hi = final_range
+    if final_lo < 0 or final_hi >= buffer_size:
+        return "POTENTIAL_OOB", f"access may exceed valid range [0, {buffer_size - 1}]", final_range
+    return "IN_BOUNDS", f"access contained in valid range [0, {buffer_size - 1}]", final_range
+
+
+def extract_length_elements(
+    length_expr: str,
+    buffer: Optional[Buffer],
+    env: Dict[str, Interval],
+    macros: Dict[str, str],
+    type_sizes: Dict[str, int],
+) -> Interval:
+    sizeof_match = re.search(r"sizeof\s*\(\s*([^()]*)\s*\)", length_expr)
+    if sizeof_match:
+        # sizeof(T) in a byte-length expression denotes one T element.
+        normalized = re.sub(r"sizeof\s*\(\s*[^()]*\s*\)", "1", length_expr)
+        return eval_interval(normalized, env, macros, type_sizes)
+    byte_range = eval_interval(length_expr, env, macros, type_sizes)
+    elem_size = buffer.element_size if buffer else 1
+    if elem_size <= 1:
+        return byte_range
+    return (byte_range[0] / elem_size, byte_range[1] / elem_size)
+
+
+class HeapOverflowAnalyzer:
+    RECTANGLE_COLORS = {100: "#c82423", 10: "#ff9933", 1: "#aaaaaa"}
+    WRITE_RE = re.compile(
+        r"(?P<base>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)\s*"
+        r"\[\s*(?P<idx>[^\]]+)\s*\]\s*(?P<op>\+=|-=|\+\+|--|=(?!=))"
+    )
+    INDEX_RE = re.compile(
+        r"(?P<base>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)\s*\[\s*(?P<idx>[^\]]+)\s*\]"
+    )
+
+    def __init__(self, code: str, entry_points: Optional[Sequence[str]] = None,
+                 max_depth: int = 24, max_expanded_calls: int = 5000):
+        self.raw_code = code
+        self.code = strip_comments(code)
+        self.macros = macros_from(self.code)
+        self.type_sizes = dict(TYPE_SIZE)
+        self.functions = identify_functions(self.code)
+        self.entry_points = list(entry_points) if entry_points else None
+        self.max_depth = max_depth
+        self.max_expanded_calls = max_expanded_calls
+        self.buffers = array_declaration_buffers(self.code, self.macros, self.type_sizes)
+        allocation_buffers(self.code, self.buffers, self.macros, self.type_sizes)
+        self.regions = extract_regions(self.code, self.functions, self.macros, self.type_sizes)
+        self.sequence: List[SequenceItem] = []
+        self.events: List[Event] = []
+
+    def extract_sequence(self) -> List[SequenceItem]:
+        self.sequence = extract_execution_sequence(
+            self.code, self.functions, self.entry_points,
+            self.max_depth, self.max_expanded_calls,
+        )
+        print(f"[DFS] extracted {len(self.sequence)} sequence entries")
+        return self.sequence
+
+    def active_interval(self, item: SequenceItem, expr: str, env: Dict[str, Interval]) -> Interval:
+        effective_env = dict(env)
+        for region in self.regions:
+            if (region.function == item.function and
+                    region.start_line <= item.line <= region.end_line and
+                    re.search(rf"\b{re.escape(region.var)}\b", expr)):
+                old = effective_env.get(region.var, (NINF, INF))
+                effective_env[region.var] = (
+                    max(old[0], region.low), min(old[1], region.high)
+                )
+        return eval_interval(expr, effective_env, self.macros, self.type_sizes)
+
+    def _record_array_reads(self, item: SequenceItem, statement: str,
+                            env: Dict[str, Interval],
+                            write_span: Optional[Tuple[int, int]] = None) -> List[Event]:
+        found: List[Event] = []
+        for match in self.INDEX_RE.finditer(statement):
+            base, idx = match.group("base"), match.group("idx")
+            if write_span and write_span[0] <= match.start() < write_span[1]:
+                continue
+            buffer = resolve_buffer(base, self.buffers)
+            if not buffer:
+                continue
+            index_range = self.active_interval(item, idx, env)
+            found.append(Event(
+                "read", base, item.line, item.function, item.call_stack,
+                buffer.capacity, buffer.kind, idx, index_range,
+                reason="array element read",
+            ))
+        return found
+
+    def _make_write_event(self, item: SequenceItem, base: str, idx_expr: str,
+                          env: Dict[str, Interval], length_expr: str = "1",
+                          is_api: bool = False) -> Event:
+        buffer = resolve_buffer(base, self.buffers)
+        index_range = self.active_interval(item, idx_expr, env)
+        length_range = extract_length_elements(
+            length_expr, buffer, env, self.macros, self.type_sizes
+        )
+        # A normal indexed assignment writes one element.
+        if not is_api:
+            length_range = (1.0, 1.0)
+        status, reason, span = status_for_access(index_range, buffer.capacity if buffer else None, length_range)
+        if span is not None and buffer is not None:
+            # Keep the visual INDEX RANGE focused on the full affected span.
+            index_range = span
+        return Event(
+            "write", base, item.line, item.function, item.call_stack,
+            buffer.capacity if buffer else None,
+            buffer.kind if buffer else None,
+            idx_expr, index_range, length_expr, status, reason,
+        )
+
+    def analyze(self) -> List[Event]:
+        if not self.sequence:
+            self.extract_sequence()
+        events: List[Event] = []
+        env_by_context: Dict[Tuple[str, ...], Dict[str, Interval]] = {}
+
+        for item in self.sequence:
+            statement = item.text.strip()
+            if not statement or statement.startswith("/*"):
+                continue
+            env = env_by_context.setdefault(item.call_stack, {})
+
+            # Track simple integer constants and recv return ranges.
+            const_match = re.match(r"(?:[A-Za-z_]\w*\s+)*(\w+)\s*=\s*(-?\d+)\s*;?$", statement)
+            if const_match:
+                env[const_match.group(1)] = (float(const_match.group(2)), float(const_match.group(2)))
+            recv_match = re.search(r"\b(\w+)\s*=\s*recv\s*\((.*)\)", statement)
+            if recv_match:
+                args = split_call_arguments(recv_match.group(2))
+                if len(args) >= 3:
+                    max_len = safe_eval(args[2], self.macros, self.type_sizes)
+                    env[recv_match.group(1)] = (0.0, float(max_len)) if max_len is not None else (0.0, INF)
+
+            # Dynamic allocation event in the DFS-expanded execution sequence.
+            alloc_match = re.search(r"\b(\w+)\s*=\s*(?:\([^;()]*\)\s*)?(malloc|calloc|realloc|new)\b", statement)
+            if alloc_match:
+                var = alloc_match.group(1)
+                buffer = self.buffers.get(var)
+                events.append(Event(
+                    "alloc", var, item.line, item.function, item.call_stack,
+                    buffer.capacity if buffer else None,
+                    buffer.kind if buffer else "heap",
+                    reason=(f"{alloc_match.group(2)} allocation" if buffer else "allocation capacity unresolved"),
+                ))
+
+            # memcpy/memmove/memset and common string-copy functions.
+            api_handled_spans: List[Tuple[int, int]] = []
+            for api in ("memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat"):
+                args = extract_call(statement, api)
+                if not args or len(args) < 2:
+                    continue
+                call_match = re.search(rf"\b{api}\s*\(", statement)
+                if call_match:
+                    api_handled_spans.append((call_match.start(), len(statement)))
+                dest_expr = args[0]
+                base, idx_expr = parse_indexed_target(dest_expr)
+                if base:
+                    length_expr = args[2] if len(args) >= 3 else "UNKNOWN_LENGTH"
+                    if api in ("strcpy", "strcat"):
+                        length_expr = "UNKNOWN_LENGTH"
+                    if length_expr == "UNKNOWN_LENGTH":
+                        length_range = (NINF, INF)
+                        buffer = resolve_buffer(base, self.buffers)
+                        index_range = self.active_interval(item, idx_expr, env)
+                        status, reason, span = status_for_access(index_range, buffer.capacity if buffer else None, length_range)
+                        events.append(Event(
+                            "write", base, item.line, item.function, item.call_stack,
+                            buffer.capacity if buffer else None, buffer.kind if buffer else None,
+                            idx_expr, span or index_range, length_expr, status,
+                            reason if buffer else "destination buffer capacity unknown",
+                        ))
+                    else:
+                        events.append(self._make_write_event(item, base, idx_expr, env, length_expr, True))
+                # Source-side read for memcpy/memmove.
+                if api in ("memcpy", "memmove") and len(args) >= 2:
+                    src_base, src_idx = parse_indexed_target(args[1])
+                    src_buffer = resolve_buffer(src_base, self.buffers) if src_base else None
+                    if src_base and src_buffer:
+                        events.append(Event(
+                            "read", src_base, item.line, item.function, item.call_stack,
+                            src_buffer.capacity, src_buffer.kind, src_idx,
+                            self.active_interval(item, src_idx, env),
+                            reason=f"{api} source read",
+                        ))
+
+            # Ordinary array element writes (including struct fields and arithmetic indices).
+            write_matches = list(self.WRITE_RE.finditer(statement))
+            for match in write_matches:
+                base, idx_expr = match.group("base"), match.group("idx").strip()
+                # Avoid re-counting an array expression inside a memory-copy API call.
+                if any(start <= match.start() < end for start, end in api_handled_spans):
+                    continue
+                events.extend(self._record_array_reads(item, statement, env, (match.start(), match.end())))
+                events.append(self._make_write_event(item, base, idx_expr, env))
+
+            # Array reads in ordinary statements, excluding memory API arguments already handled.
+            if not write_matches and not api_handled_spans:
+                events.extend(self._record_array_reads(item, statement, env))
+
+        # Stable order follows DFS sequence position, then source-local event order.
+        # Declaration events are placed first; all other events remain in expansion order.
+        self.events = events
+        for i, event in enumerate(self.events, 1):
+            pass
+        return self.events
+
+    @staticmethod
+    def _decompose_count(count: int) -> List[Tuple[int, int]]:
+        count = max(0, int(count))
+        n100, rem = divmod(count, 100)
+        n10, n1 = divmod(rem, 10)
+        return [(100, n100), (10, n10), (1, n1)]
+
+    def _draw_rectangle_group(
+        self, ax, center_x: float, base_y: float, count: int,
+        title: str, overflow_units: int = 0, show_open_end: bool = False,
+        max_rectangles: int = 18,
+    ) -> None:
+        rectangle_w, rectangle_h, gap = 0.48, 0.12, 0.025
+        x, y = center_x - rectangle_w / 2, base_y
+        rectangles: List[int] = []
+        for unit, number in self._decompose_count(count):
+            rectangles.extend([unit] * number)
+        if len(rectangles) > max_rectangles:
+            rectangles = rectangles[:max_rectangles]
+        for unit in rectangles:
+            ax.add_patch(Rectangle(
+                (x, y), rectangle_w, rectangle_h,
+                facecolor=self.RECTANGLE_COLORS[unit], edgecolor="black", linewidth=0.75,
+            ))
+            y += rectangle_h + gap
+
+        extra_rectangles: List[int] = []
+        for unit, number in self._decompose_count(overflow_units):
+            extra_rectangles.extend([unit] * number)
+        for unit in extra_rectangles[:max_rectangles]:
+            ax.add_patch(Rectangle(
+                (x, y), rectangle_w, rectangle_h,
+                facecolor=self.RECTANGLE_COLORS[unit], edgecolor="#e00000", linewidth=2.8,
+            ))
+            y += rectangle_h + gap
+
+        if show_open_end:
+            ax.annotate(
+                "", xy=(center_x, y + 0.18), xytext=(center_x, y - 0.02),
+                arrowprops=dict(arrowstyle="-|>", color="#d00000", lw=1.8),
+            )
+        ax.text(center_x, base_y - 0.13, title, ha="center", va="top", fontsize=7.2, weight="bold")
+
+    def _draw_unknown_group(self, ax, center_x: float, base_y: float, title: str) -> None:
+        # Use an explicit label instead of '?' so missing static-analysis facts
+        # are unambiguous in the generated feature image.
+        ax.text(
+            center_x, base_y + 0.15, "UNKNOWN",
+            ha="center", va="center", fontsize=8.5,
+            color="#666666", weight="bold",
+        )
+        ax.text(center_x, base_y - 0.13, title, ha="center", va="top", fontsize=7.2, weight="bold")
+
+    def _draw_write_rectangle_pair(self, ax, cx: float, base_y: float, ev: Event) -> None:
+        left_x, right_x = cx - 0.78, cx + 0.78
+        if ev.buffer_size is not None:
+            self._draw_rectangle_group(ax, left_x, base_y, ev.buffer_size, "BUFFER")
+        else:
+            self._draw_unknown_group(ax, left_x, base_y, "BUFFER")
+
+        if ev.index_range is None:
+            self._draw_unknown_group(ax, right_x, base_y, "INDEX RANGE")
+            return
+
+        lo, hi = ev.index_range
+        if hi != INF and lo != NINF and hi >= lo:
+            total = int(hi - lo + 1)
+            if ev.buffer_size is not None:
+                valid_lo, valid_hi = max(0, int(lo)), min(ev.buffer_size - 1, int(hi))
+                valid_count = max(0, valid_hi - valid_lo + 1)
+                overflow_count = max(0, total - valid_count)
+                self._draw_rectangle_group(
+                    ax, right_x, base_y, valid_count, "INDEX RANGE",
+                    overflow_units=overflow_count,
+                )
+            else:
+                self._draw_rectangle_group(ax, right_x, base_y, total, "INDEX RANGE")
+        elif hi == INF and lo != NINF and ev.buffer_size is not None:
+            self._draw_rectangle_group(
+                ax, right_x, base_y, ev.buffer_size, "INDEX RANGE",
+                overflow_units=ev.buffer_size, show_open_end=True,
+            )
+        else:
+            self._draw_unknown_group(ax, right_x, base_y, "INDEX RANGE")
+
+    def draw_timeline(self, events: Sequence[Event], out_file: str = "timeline_bof_rectangle_ranges.png") -> None:
+        n = len(events)
+        gap = 3.55
+        fig, ax = plt.subplots(figsize=(max(14, n * gap + 1), 9.2), dpi=170)
+        ax.set_xlim(-0.8, max(1, n) * gap)
+        ax.set_ylim(-5.8, 8.0)
+        ax.axis("off")
+        ax.set_title(
+            "Buffer Overflow Static Features | Rectangle-based Element Representation",
+            color="#cc0000", fontsize=14, weight="bold", pad=15,
+        )
+
+        if not events:
+            ax.text(0.5, 0.5, "No memory events extracted from the DFS sequence",
+                    transform=ax.transAxes, ha="center", va="center", fontsize=13, color="#666666")
+
+        for k, ev in enumerate(events):
+            x = k * gap
+            cx = x + 1.35
+            if ev.kind == "write":
+                self._draw_write_rectangle_pair(ax, cx, 2.30, ev)
+            elif ev.kind in ("alloc", "read"):
+                if ev.buffer_size is not None:
+                    self._draw_rectangle_group(ax, cx, 2.30, ev.buffer_size, "BUFFER")
+                else:
+                    self._draw_unknown_group(ax, cx, 2.30, "BUFFER")
+
+            ax.add_patch(Ellipse(
+                (cx, 0.85), 1.65, 1.05,
+                facecolor="#ffdd77", edgecolor="black", linewidth=1.0,
+            ))
+            display_var = ev.var if len(ev.var) <= 17 else ev.var[:14] + "..."
+            label = f"{ev.kind.upper()}\n{display_var}"
+            if ev.index_var:
+                display_idx = ev.index_var if len(ev.index_var) <= 13 else ev.index_var[:10] + "..."
+                label += f"\n[{display_idx}]"
+            ax.text(cx, 0.85, label, ha="center", va="center", fontsize=6.8)
+
+            if ev.kind == "write":
+                if ev.status == "IN_BOUNDS":
+                    color, tcolor, tag = "#fff29a", "black", "IN-BOUNDS"
+                elif ev.status == "POTENTIAL_OOB":
+                    color, tcolor, tag = "#dd3333", "white", "POTENTIAL OOB"
+                else:
+                    color, tcolor, tag = "#bdbdbd", "black", "UNKNOWN"
+                w = 1.75
+                pts = [
+                    [cx - w / 2, -0.35], [cx + w / 2, -0.35],
+                    [cx + w / 2 - 0.24, -1.18], [cx - w / 2 + 0.24, -1.18],
+                ]
+                ax.add_patch(Polygon(pts, facecolor=color, edgecolor="black", linewidth=1.0))
+                ax.text(cx, -0.77, f"WRITE\n{tag}", ha="center", va="center",
+                        fontsize=7.1, color=tcolor, weight="bold")
+
+            ax.text(cx, -1.75, f"Step {k + 1}", ha="center", va="center", fontsize=9, weight="bold")
+            context = f"{ev.function}:{ev.line}" if ev.function else f"line {ev.line}"
+            if len(context) > 27:
+                context = context[:23] + "..."
+            ax.text(cx, -2.05, context, ha="center", va="center", fontsize=6.2, color="#555555")
+
+        y = -2.75
+        ax.add_patch(Rectangle((-0.15, y), 0.32, 0.20, facecolor="#ff9933", edgecolor="black", linewidth=0.7))
+        ax.text(0.28, y + 0.10, "Normal rectangle", va="center", fontsize=7.5)
+        ax.add_patch(Rectangle((2.15, y), 0.32, 0.20, facecolor="#ff9933", edgecolor="#e00000", linewidth=2.8))
+        ax.text(2.58, y + 0.10, "Possible out-of-buffer continuation (red outline)", va="center", fontsize=7.5)
+        ax.text(-0.15, -3.45,
+                "Each WRITE has two rectangle groups: BUFFER capacity (left) and INDEX RANGE (right).",
+                fontsize=8)
+        ax.text(-0.15, -3.82, "Rectangle units:", fontsize=7.5, weight="bold")
+        unit_legend = [
+            (self.RECTANGLE_COLORS[1], "1 element"),
+            (self.RECTANGLE_COLORS[10], "10 elements"),
+            (self.RECTANGLE_COLORS[100], "100 elements"),
+        ]
+        unit_x = 1.15
+        for color, label in unit_legend:
+            ax.add_patch(Rectangle((unit_x, -3.92), 0.28, 0.16,
+                                   facecolor=color, edgecolor="black", linewidth=0.6))
+            ax.text(unit_x + 0.36, -3.84, label, va="center", fontsize=7.2)
+            unit_x += 1.55
+        ax.text(-0.15, -4.45,
+                "For an unbounded index, the red-outlined continuation is a visual cue, not a finite upper-bound claim.",
+                fontsize=7.2, color="#444444")
+        plt.tight_layout()
+        plt.savefig(out_file, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+        print(f"[SAVED] {out_file} (300 DPI)")
+
+
+# Demonstration based on the supplied Helix MP3 snippet.
+DEMO_C_CODE = r'''
+#define HELIX_MP3_MAX_SAMPLES_PER_FRAME 1152
+typedef struct {
+    int32_t pcm_buffer[1152];
+    int32_t pcm_samples_left;
+} helix_mp3_t;
+
+static void helix_mp3_convert_pcm_mono_to_stereo(helix_mp3_t *mp3)
+{
+    for (int32_t i = mp3->pcm_samples_left - 1; i >= 0; --i) {
+        mp3->pcm_buffer[2 * i] = mp3->pcm_buffer[i];
+        mp3->pcm_buffer[2 * i + 1] = mp3->pcm_buffer[i];
+    }
+    mp3->pcm_samples_left *= 2;
+}
+
+void helix_mp3_read_pcm_frames_s16(helix_mp3_t *mp3, int32_t *buffer, int samples_read, int samples_to_consume)
+{
+    helix_mp3_convert_pcm_mono_to_stereo(mp3);
+    memcpy(&buffer[samples_read], &mp3->pcm_buffer[HELIX_MP3_MAX_SAMPLES_PER_FRAME - mp3->pcm_samples_left], samples_to_consume * sizeof(int32_t));
+}
+'''
+
+
+def process_one_file(input_path: Optional[Path], entry_points: Optional[Sequence[str]], output_path: Path,
+                     max_depth: int, max_expanded_calls: int) -> None:
+    if input_path is None:
+        code = DEMO_C_CODE
+        print("[INPUT] using embedded Helix MP3 demonstration code")
+    else:
+        code = input_path.read_text(encoding="utf-8", errors="ignore")
+        print(f"[INPUT] {input_path}")
+
+    analyzer = HeapOverflowAnalyzer(code, entry_points, max_depth, max_expanded_calls)
+    print("\n========== IDENTIFIED FUNCTIONS ==========")
+    for func in analyzer.functions:
+        print(f"{func.return_type} {func.name}({', '.join(func.parameters)}) [lines {func.start_line}-{func.end_line}]")
+    if not analyzer.functions:
+        print("[ERROR] No function definitions were identified. Check the source format or function signatures.")
+        analyzer.draw_timeline([], str(output_path))
+        return
+
+    print("\n========== DISCOVERED BUFFERS ==========")
+    for buffer in analyzer.buffers.values():
+        print(f"[{buffer.kind.upper()}] {buffer.name}: {buffer.c_type}[{buffer.capacity}] "
+              f"(element size={buffer.element_size} bytes, line={buffer.line})")
+
+    print("\n========== DFS EXECUTION SEQUENCE ==========")
+    sequence = analyzer.extract_sequence()
+    for item in sequence:
+        stack_text = " -> ".join(item.call_stack)
+        print(f"{item.sequence_position:04d}. [{item.function}:{item.line}] {item.text} "
+              f"{{call-stack: {stack_text}}}")
+
+    print("\n========== HEAP OVERFLOW EVENTS ==========")
+    events = analyzer.analyze()
+    if not events:
+        print("[WARN] No memory events were extracted. The image will contain an explicit empty-state message.")
+    for event in events:
+        print(event)
+
+    analyzer.draw_timeline(events, str(output_path))
+    print("\n========== WRITE SUMMARY ==========")
+    for event in events:
+        if event.kind == "write":
+            print(f"{event.function}:{event.line} {event.var}[{event.index_var}]: "
+                  f"{event.status}; index={event.index_range}; buffer_size={event.buffer_size}; "
+                  f"reason={event.reason}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="DFS-based interprocedural Heap Overflow feature extraction with rectangle visualization."
+    )
+    parser.add_argument("--input", "-i", help="C/C++ source file. If omitted, run the embedded demonstration.")
+    parser.add_argument("--entry", action="append", help="Entry function (repeat --entry for multiple entries).")
+    parser.add_argument("--output", "-o", default="timeline_bof_rectangle_ranges1.png", help="Output PNG path.")
+    parser.add_argument("--max-depth", type=int, default=24, help="Maximum DFS call depth (default: 24).")
+    parser.add_argument("--max-calls", type=int, default=5000, help="Maximum expanded calls (default: 5000).")
+    args = parser.parse_args()
+
+    input_path = Path(args.input) if args.input else None
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    process_one_file(input_path, args.entry, output_path, args.max_depth, args.max_calls)
+
+
+if __name__ == "__main__":
+    main()
